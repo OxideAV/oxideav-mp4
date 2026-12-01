@@ -699,6 +699,28 @@ impl TrackHeaderTimestamps {
     }
 }
 
+/// The media timescale (`mdhd`, ISO/IEC 14496-12 §8.4.2) to write one
+/// stream at, overriding the muxer's own choice: see
+/// [`Mp4MuxerOptions::track_timescales`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TrackTimescale {
+    /// Index into the `streams` slice handed to the muxer.
+    pub stream_index: usize,
+    /// Ticks a second; not zero.
+    pub timescale: u32,
+}
+
+impl TrackTimescale {
+    /// `timescale` ticks a second for stream `stream_index`.
+    pub fn new(stream_index: usize, timescale: u32) -> Self {
+        Self {
+            stream_index,
+            timescale,
+        }
+    }
+}
+
 /// How the non-fragmented muxer groups a track's samples into chunks
 /// (ISO/IEC 14496-12 §8.7.4). Whatever the policy, a chunk also ends
 /// when another track's sample is written after it, since a chunk is a
@@ -864,6 +886,16 @@ pub struct Mp4MuxerOptions {
     /// historical value). `Some(n)` fixes it; zero is rejected at
     /// `open`.
     pub movie_timescale: Option<u32>,
+    /// Media timescales (`mdhd`, §8.4.2) chosen by the caller, one
+    /// [`TrackTimescale`] per stream to override. A stream without one
+    /// gets the timescale its own clock asks for: the sample rate for
+    /// audio, otherwise the denominator of its time base (`1/24` → 24,
+    /// `1001/30000` → 30000), so every timestamp is a whole number of
+    /// ticks; a stream with no usable time base gets a multiple of its
+    /// frame rate, else 90000. Timestamps that are not whole ticks of a
+    /// chosen timescale are rounded to the nearest tick one by one, so
+    /// the error never exceeds half a tick and does not accumulate.
+    pub track_timescales: Vec<TrackTimescale>,
 }
 
 impl Mp4MuxerOptions {
@@ -961,6 +993,23 @@ impl Mp4MuxerOptions {
     }
 
     /// Set `movie_timescale`.
+    /// Write stream `stream_index` at the media timescale `timescale`
+    /// (see [`Mp4MuxerOptions::track_timescales`]); a second call for
+    /// the same stream replaces the first.
+    pub fn with_track_timescale(mut self, stream_index: usize, timescale: u32) -> Self {
+        self.track_timescales
+            .retain(|t| t.stream_index != stream_index);
+        self.track_timescales
+            .push(TrackTimescale::new(stream_index, timescale));
+        self
+    }
+
+    /// Replace the whole [`Mp4MuxerOptions::track_timescales`] list.
+    pub fn with_track_timescales(mut self, track_timescales: Vec<TrackTimescale>) -> Self {
+        self.track_timescales = track_timescales;
+        self
+    }
+
     pub fn with_movie_timescale(mut self, movie_timescale: u32) -> Self {
         self.movie_timescale = Some(movie_timescale);
         self
@@ -986,6 +1035,7 @@ impl Default for Mp4MuxerOptions {
             compact_sample_sizes: false,
             track_gapless: Vec::new(),
             movie_timescale: None,
+            track_timescales: Vec::new(),
         }
     }
 }
@@ -1039,8 +1089,8 @@ impl Mp4MuxerOptions {
     /// The movie timescale to write: the caller's, else the media
     /// timescale of the first track with a gapless edit list
     /// (`media_time_scale` maps a stream index to it), else
-    /// `automatic` — the media timescale of an audio track whose
-    /// automatic edit list should be sample-exact — else 1000.
+    /// `automatic` — the timescale on which the automatic edit lists
+    /// are exact — else 1000.
     pub(crate) fn resolve_movie_timescale(
         &self,
         media_time_scale: impl Fn(usize) -> u32,
@@ -1056,6 +1106,37 @@ impl Mp4MuxerOptions {
             })
             .or(automatic.filter(|&scale| scale != 0))
             .unwrap_or(1000)
+    }
+
+    /// The media timescale the caller chose for `stream_index`.
+    pub(crate) fn timescale_for(&self, stream_index: usize) -> Option<u32> {
+        self.track_timescales
+            .iter()
+            .find(|t| t.stream_index == stream_index)
+            .map(|t| t.timescale)
+    }
+
+    /// Reject, at `open`, a [`TrackTimescale`] of zero or for a stream
+    /// that does not exist.
+    pub(crate) fn validate_track_timescales(
+        &self,
+        stream_count: usize,
+    ) -> oxideav_core::Result<()> {
+        for t in &self.track_timescales {
+            if t.stream_index >= stream_count {
+                return Err(oxideav_core::Error::invalid(format!(
+                    "mp4 muxer: track_timescales stream_index {} out of range ({} streams)",
+                    t.stream_index, stream_count
+                )));
+            }
+            if t.timescale == 0 {
+                return Err(oxideav_core::Error::invalid(format!(
+                    "mp4 muxer: track_timescales entry for stream {} is zero",
+                    t.stream_index
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The [`TrackGapless`] directive targeting `stream_index`, if any.

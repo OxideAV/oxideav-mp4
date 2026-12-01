@@ -44,6 +44,7 @@ use crate::sample_entries::{
 use crate::sample_groups::{
     CompactSampleToGroup, SampleGroupDescription, SampleToGroup, build_csgp, build_sbgp, build_sgpd,
 };
+use crate::timing::{TrackClock, rescale_round};
 
 /// Per-track state kept between `write_packet` calls.
 pub(crate) struct TrackState {
@@ -84,8 +85,11 @@ pub(crate) struct TrackState {
     next_sample_index: u32,
     /// Cumulative media-time-scale ticks written so far.
     pub(crate) cumulative_duration: u64,
-    /// PTS of the previous packet in media time scale, for delta calculation.
-    pub(crate) prev_pts_in_ts: Option<i64>,
+    /// The decode timeline: packet timestamps to ticks and deltas.
+    pub(crate) clock: TrackClock,
+    /// The latest sample, whose duration is final only once the next
+    /// packet's decode time is known (or the track ends).
+    open_sample: Option<OpenSample>,
     /// First PTS in media time scale (for duration calculation + elst).
     pub(crate) first_pts_in_ts: Option<i64>,
     /// Smallest PTS in media time scale: the first presented time.
@@ -95,8 +99,6 @@ pub(crate) struct TrackState {
     /// this — not the first PTS — is where presentation time 0 sits on
     /// it (§8.6.1.3); `None` when the packets carry no DTS.
     pub(crate) first_dts_in_ts: Option<i64>,
-    /// Previous packet's DTS in media time scale, for decode deltas.
-    pub(crate) prev_dts_in_ts: Option<i64>,
     /// End of the presented range (`pts + duration` of the latest
     /// packet) in media time scale — the edit-list segment end when the
     /// track starts with pre-roll (negative first PTS).
@@ -122,18 +124,20 @@ pub(crate) struct TrackState {
 }
 
 impl TrackState {
+    #[cfg(test)]
     pub(crate) fn new(stream: StreamInfo, sample_entry: SampleEntry) -> Self {
-        // Media time scale (§8.4.2.3): the sample rate for audio, so a
-        // tick is an audio frame; otherwise the stream's own clock, so
-        // every timestamp it hands over is kept exactly.
-        let media_time_scale = match stream.params.media_type {
-            MediaType::Audio => stream
-                .params
-                .sample_rate
-                .filter(|&r| r > 0)
-                .unwrap_or_else(|| time_scale_for(stream.time_base)),
-            _ => time_scale_for(stream.time_base),
-        };
+        Self::with_timescale(stream, sample_entry, None)
+    }
+
+    /// A track at the media timescale `chosen`, or the one the rule in
+    /// [`crate::timing`] gives the stream.
+    pub(crate) fn with_timescale(
+        stream: StreamInfo,
+        sample_entry: SampleEntry,
+        chosen: Option<u32>,
+    ) -> Self {
+        let media_time_scale = crate::timing::media_timescale(&stream, chosen);
+        let clock = TrackClock::new(&stream, media_time_scale);
         Self {
             stream,
             media_time_scale,
@@ -151,16 +155,42 @@ impl TrackState {
             last_samples_per_chunk: 0,
             next_sample_index: 0,
             cumulative_duration: 0,
-            prev_pts_in_ts: None,
+            clock,
+            open_sample: None,
             first_pts_in_ts: None,
             min_pts_in_ts: None,
             first_dts_in_ts: None,
-            prev_dts_in_ts: None,
             presentation_end_in_ts: None,
             aac_asc_synthesised: false,
             tkhd_timestamps: crate::demux::HeaderTimestamps::default(),
             mdhd_timestamps: crate::demux::HeaderTimestamps::default(),
             compact_sample_sizes: false,
+        }
+    }
+
+    /// Record the final duration of the latest sample: its `stts` run,
+    /// the media duration and the end of the presented range.
+    fn settle_sample(&mut self, delta: u32) {
+        let Some(open) = self.open_sample.take() else {
+            return;
+        };
+        match self.stts.last_mut() {
+            Some((count, d)) if *d == delta => *count += 1,
+            _ => self.stts.push((1, delta)),
+        }
+        self.cumulative_duration += u64::from(delta);
+        if let Some(p) = open.pts {
+            let end = open.stated_end.unwrap_or(p + i64::from(delta));
+            self.presentation_end_in_ts =
+                Some(self.presentation_end_in_ts.map_or(end, |e| e.max(end)));
+        }
+    }
+
+    /// The track is complete: its last sample keeps the duration it
+    /// was queued with.
+    pub(crate) fn seal(&mut self) {
+        if let Some(open) = self.open_sample {
+            self.settle_sample(open.provisional);
         }
     }
 
@@ -179,6 +209,14 @@ impl TrackState {
         }
         self.current_chunk_samples = 0;
     }
+}
+
+/// The sample whose duration is still open (see `TrackState::open_sample`).
+#[derive(Clone, Copy, Debug)]
+struct OpenSample {
+    pts: Option<i64>,
+    stated_end: Option<i64>,
+    provisional: u32,
 }
 
 /// Default entry point: matches the historical `mp4` muxer (major=`mp42`,
@@ -248,6 +286,7 @@ pub fn open_with_options(
     }
     options.validate_track_header_timestamps(streams.len())?;
     options.validate_track_gapless(streams)?;
+    options.validate_track_timescales(streams.len())?;
     let mut tracks = Vec::with_capacity(streams.len());
     for (i, s) in streams.iter().enumerate() {
         // AAC without extradata: synthesise the AudioSpecificConfig the
@@ -272,7 +311,7 @@ pub fn open_with_options(
         {
             entry = apply_protection(entry, s.params.media_type, prot)?;
         }
-        let mut track = TrackState::new(s.clone(), entry);
+        let mut track = TrackState::with_timescale(s.clone(), entry, options.timescale_for(i));
         track.aac_asc_synthesised =
             asc_synthesised && !options.track_protection.iter().any(|p| p.stream_index == i);
         // §8.3.2 / §8.4.2 header timestamps: movie-wide value unless a
@@ -470,34 +509,22 @@ impl Muxer for Mp4Muxer {
         // Now update bookkeeping on the track (released borrow above).
         let t = &mut self.tracks[idx];
 
-        // Convert packet pts (in its own time_base) to track's media time scale.
-        let pts_in_ts = packet
-            .pts
-            .map(|v| rescale_to_media_ts(v, packet.time_base, t.media_time_scale));
-        let dts_in_ts = packet
-            .dts
-            .map(|v| rescale_to_media_ts(v, packet.time_base, t.media_time_scale));
-        // Decode delta: packet.duration rescaled; else the difference
-        // from the previous packet's DTS (or PTS when there is no DTS).
-        let delta = compute_delta(t, packet, pts_in_ts, dts_in_ts);
-
+        // Place the packet on the track's decode timeline: the sample
+        // before it gets its final duration (the step to this decode
+        // time), this one a provisional one.
+        let at = t.clock.push(packet)?;
+        if let Some(delta) = at.prev_delta {
+            t.settle_sample(delta);
+        }
         t.sample_sizes.push(data.len() as u32);
-        // stts RLE: append a new (1, delta) or extend the last run.
-        match t.stts.last_mut() {
-            Some((count, d)) if *d == delta => *count += 1,
-            _ => t.stts.push((1, delta)),
+        if t.next_sample_index == 0 {
+            t.first_dts_in_ts = Some(at.dts);
         }
-        t.cumulative_duration += delta as u64;
         // ISO/IEC 14496-12 §8.6.1.3: the composition offset of a sample
-        // is its presentation time minus its decode time.
-        if let Some(d) = dts_in_ts {
-            if t.next_sample_index == 0 {
-                t.first_dts_in_ts = Some(d);
-            }
-            t.prev_dts_in_ts = Some(d);
-        }
-        let offset = match (pts_in_ts, dts_in_ts) {
-            (Some(p), Some(d)) => i32::try_from(p - d).map_err(|_| {
+        // is its presentation time minus its decode time — the decode
+        // time the tables give it.
+        let offset = match at.pts {
+            Some(p) if at.reorderable => i32::try_from(p - at.dts).map_err(|_| {
                 Error::invalid("mp4 muxer: composition offset outside the 32-bit range")
             })?,
             _ => 0,
@@ -506,6 +533,11 @@ impl Muxer for Mp4Muxer {
             Some((count, o)) if *o == offset => *count += 1,
             _ => t.ctts.push((1, offset)),
         }
+        t.open_sample = Some(OpenSample {
+            pts: at.pts,
+            stated_end: at.stated_end,
+            provisional: at.provisional,
+        });
         if packet.flags.keyframe {
             t.keyframes.push(t.next_sample_index + 1);
         }
@@ -526,21 +558,14 @@ impl Muxer for Mp4Muxer {
             t.close_current_chunk();
         }
 
-        if let Some(p) = pts_in_ts {
+        if let Some(p) = at.pts {
             if t.first_pts_in_ts.is_none() {
                 t.first_pts_in_ts = Some(p);
             }
             t.min_pts_in_ts = Some(t.min_pts_in_ts.map_or(p, |m| m.min(p)));
-            t.prev_pts_in_ts = Some(p);
-            let end = p + i64::from(delta);
-            t.presentation_end_in_ts = Some(t.presentation_end_in_ts.map_or(end, |e| e.max(end)));
-        } else {
-            // Without pts, accumulate via deltas.
-            let base = t.prev_pts_in_ts.unwrap_or(0);
-            t.prev_pts_in_ts = Some(base + delta as i64);
-            if t.first_pts_in_ts.is_none() {
-                t.first_pts_in_ts = Some(0);
-            }
+        } else if t.first_pts_in_ts.is_none() {
+            // Without presentation times the track starts at 0.
+            t.first_pts_in_ts = Some(0);
         }
         t.next_sample_index += 1;
         Ok(())
@@ -554,9 +579,11 @@ impl Muxer for Mp4Muxer {
             return Err(Error::other("mp4 muxer: write_trailer before write_header"));
         }
 
-        // Close any open chunks.
+        // Close any open chunks; the last sample of each track keeps
+        // its provisional duration.
         for t in &mut self.tracks {
             t.close_current_chunk();
+            t.seal();
         }
 
         if self.options.faststart {
@@ -693,49 +720,42 @@ fn build_moov(tracks: &[TrackState], options: &Mp4MuxerOptions) -> Result<Vec<u8
     let track_sample_groups: &[TrackSampleGroups] = &options.track_sample_groups;
     let pssh = &options.pssh;
     let movie_times = options.resolve_movie_timestamps();
-    // An audio track that gets an automatic edit list (encoder priming
-    // to skip, padding to trim): at its sample rate the edit is exact
-    // to the audio frame, where milliseconds would cut up to a
-    // millisecond of audio off the end.
-    let exact_audio = tracks
-        .iter()
-        .enumerate()
-        .find(|(i, t)| {
-            write_edit_list
-                && t.stream.params.media_type == MediaType::Audio
-                && !track_edit_lists.iter().any(|e| e.stream_index == *i)
-                && build_edts(t, t.media_time_scale, 0).is_some()
-        })
-        .map(|(_, t)| t.media_time_scale);
+    // Edit-list times (an empty edit's length, a segment's duration)
+    // are movie-timescale ticks: the tracks that get an automatic edit
+    // list decide the movie timescale, so that their edits are exact —
+    // a multiple of each of their media timescales, or, when no 32-bit
+    // value is one, the first such audio track's sample rate.
+    let automatic = |i: usize, t: &TrackState| {
+        write_edit_list
+            && !track_edit_lists.iter().any(|e| e.stream_index == i)
+            && options.gapless_for(i).is_none_or(|g| !g.write_edit_list)
+            && EditPlan::of(t, t.media_time_scale).is_some()
+    };
+    let edited = || tracks.iter().enumerate().filter(|(i, t)| automatic(*i, t));
+    // A caller who supplies edit lists of their own (whose lengths are
+    // movie-timescale ticks) without stating the movie timescale keeps
+    // the plain rule: such an audio track's sample rate, else 1000.
+    let common = track_edit_lists
+        .is_empty()
+        .then(|| crate::timing::common_timescale(edited().map(|(_, t)| t.media_time_scale)))
+        .flatten();
+    let exact = common.or_else(|| {
+        edited()
+            .find(|(_, t)| t.stream.params.media_type == MediaType::Audio)
+            .map(|(_, t)| t.media_time_scale)
+    });
     // mvhd: the longest track's duration in the movie timescale (the
-    // caller's, a gapless track's sample rate, such an audio track's,
-    // or 1000).
-    let movie_timescale: u32 = options.resolve_movie_timescale(
-        |i| tracks.get(i).map_or(0, |t| t.media_time_scale),
-        exact_audio,
-    );
+    // caller's, a gapless track's sample rate, the one the automatic
+    // edit lists ask for, or 1000).
+    let movie_timescale: u32 =
+        options.resolve_movie_timescale(|i| tracks.get(i).map_or(0, |t| t.media_time_scale), exact);
     // `udta` with the gapless metadata item, when a directive asks.
     let mut udta: Option<Vec<u8>> = None;
+    // Each track's edit list (the caller's, the gapless one, the
+    // automatic one) and its duration: the sum of its edits, or
+    // without an edit list the media duration (§8.3.2.3).
+    let mut traks = Vec::with_capacity(tracks.len());
     let mut movie_duration: u64 = 0;
-    for (i, t) in tracks.iter().enumerate() {
-        let track_duration_movie =
-            rescale_u64(t.cumulative_duration, t.media_time_scale, movie_timescale);
-        if track_duration_movie > movie_duration {
-            movie_duration = track_duration_movie;
-        }
-        // next_track_id: we use i+2 (ids are 1-based and we want to reserve
-        // space for future tracks).
-        let _ = i;
-    }
-    let next_track_id = (tracks.len() as u32) + 1;
-
-    let mut moov_body = Vec::new();
-    moov_body.extend_from_slice(&build_mvhd(
-        movie_timescale,
-        movie_duration,
-        next_track_id,
-        movie_times,
-    ));
     for (i, t) in tracks.iter().enumerate() {
         // Gather all sample-group directives that target this stream index.
         // Multiple directives for the same stream accumulate in encounter
@@ -774,16 +794,47 @@ fn build_moov(tracks: &[TrackState], options: &Mp4MuxerOptions) -> Result<Vec<u8
                     plan.itunsmpb_udta(t.media_time_scale, t.stream.params.sample_rate, false)?;
             }
         }
-        moov_body.extend_from_slice(&build_trak(
+        let media_duration =
+            rescale_round(t.cumulative_duration, t.media_time_scale, movie_timescale);
+        let (edts, duration) = match explicit_elst {
+            // A list with an open-ended edit has no sum: the media
+            // duration stands in.
+            Some(entries) => (
+                Some(wrap_box(b"edts", &crate::demux::build_elst_box(entries)?)),
+                entries
+                    .iter()
+                    .try_fold(0u64, |sum, e| {
+                        (e.segment_duration != 0).then(|| sum.saturating_add(e.segment_duration))
+                    })
+                    .unwrap_or(media_duration),
+            ),
+            None => match EditPlan::of(t, movie_timescale).filter(|_| write_edit_list) {
+                Some(plan) => (Some(plan.edts()), plan.delay + plan.segment),
+                None => (None, media_duration),
+            },
+        };
+        movie_duration = movie_duration.max(duration);
+        traks.push(build_trak(
             i as u32 + 1,
             t,
-            movie_timescale,
-            write_edit_list,
-            explicit_elst,
+            duration,
+            edts.as_deref(),
             &track_sbgp,
             &track_sgpd,
             &track_csgp,
         )?);
+    }
+    let next_track_id = (tracks.len() as u32) + 1;
+
+    let mut moov_body = Vec::new();
+    moov_body.extend_from_slice(&build_mvhd(
+        movie_timescale,
+        movie_duration,
+        next_track_id,
+        movie_times,
+    ));
+    for trak in &traks {
+        moov_body.extend_from_slice(trak);
     }
     // ISO/IEC 23001-7 §8.1: moov-level pssh boxes, one per DRM
     // system, after the trak boxes.
@@ -1029,45 +1080,32 @@ pub(crate) fn build_mvhd(
     wrap_box(b"mvhd", &body)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_trak(
     track_id: u32,
     t: &TrackState,
-    movie_timescale: u32,
-    write_edit_list: bool,
-    explicit_elst: Option<&[crate::demux::EditListEntry]>,
+    duration: u64,
+    edts: Option<&[u8]>,
     sbgp: &[&SampleToGroup],
     sgpd: &[&SampleGroupDescription],
     csgp: &[&CompactSampleToGroup],
 ) -> Result<Vec<u8>> {
     let mut body = Vec::new();
-    let track_duration_movie =
-        rescale_u64(t.cumulative_duration, t.media_time_scale, movie_timescale);
     body.extend_from_slice(&build_tkhd(
         track_id,
-        track_duration_movie,
+        duration,
         &t.stream,
         t.tkhd_timestamps,
     ));
-    // edts/elst (ISO/IEC 14496-12 §8.6.5–6) goes between tkhd and mdia. An
-    // explicit caller-supplied list is emitted verbatim (and regardless of
-    // `write_edit_list` — the flag governs only the automatic start-delay
-    // emission below); otherwise emit the automatic form when the track has
-    // a positive start delay to offset.
-    if let Some(entries) = explicit_elst {
-        let elst = crate::demux::build_elst_box(entries)?;
-        body.extend_from_slice(&wrap_box(b"edts", &elst));
-    } else if write_edit_list
-        && let Some(edts) = build_edts(t, movie_timescale, track_duration_movie)
-    {
-        body.extend_from_slice(&edts);
+    // edts/elst (ISO/IEC 14496-12 §8.6.5–6) goes between tkhd and mdia.
+    if let Some(edts) = edts {
+        body.extend_from_slice(edts);
     }
     body.extend_from_slice(&build_mdia_with_sample_groups(t, sbgp, sgpd, csgp)?);
     Ok(wrap_box(b"trak", &body))
 }
 
-/// Build the `edts/elst` that puts a track's samples back at the times
-/// their packets carried (ISO/IEC 14496-12 §8.6.5–6).
+/// The automatic edit list that puts a track's samples back at the
+/// times their packets carried (ISO/IEC 14496-12 §8.6.5–6).
 ///
 /// Media time 0 is the first sample's decode time (§8.6.1.2), so a
 /// packet time `T` sits at media composition time `T - first_dts`. The
@@ -1083,52 +1121,61 @@ fn build_trak(
 ///    the end of the presented range (`max(pts + duration)`), which
 ///    also trims trailing padding a shortened final packet declares.
 ///
-/// Nothing is written when both would be the identity. This is the
+/// There is no plan when both would be the identity. This is the
 /// mapping the demuxer's edit-list timeline inverts: pre-roll comes
 /// back at negative, `discard`-flagged timestamps and a delayed track
 /// at its delay.
-///
-/// `version` is chosen per §8.6.6.2: version 1 (64-bit fields) when any
-/// field exceeds the 32-bit range, else version 0.
-fn build_edts(t: &TrackState, movie_timescale: u32, track_duration_movie: u64) -> Option<Vec<u8>> {
-    let first_pts = t.first_pts_in_ts?;
-    let origin = t.first_dts_in_ts.unwrap_or(first_pts);
-    let start = t.min_pts_in_ts.unwrap_or(first_pts).max(0);
-    let media_time = start.checked_sub(origin)?.max(0);
-    let delay_movie = rescale_u64(start as u64, t.media_time_scale, movie_timescale);
-    if delay_movie == 0 && media_time == 0 {
-        return None;
-    }
-    // The presented range, or (packets without timestamps) the media
-    // that is left.
-    let segment_movie = match t.presentation_end_in_ts {
-        Some(end) => rescale_u64(
-            end.saturating_sub(start).max(0) as u64,
-            t.media_time_scale,
-            movie_timescale,
-        ),
-        None => track_duration_movie.saturating_sub(rescale_u64(
-            media_time as u64,
-            t.media_time_scale,
-            movie_timescale,
-        )),
-    };
-    let use_v1 = delay_movie > u32::MAX as u64
-        || segment_movie > u32::MAX as u64
-        || media_time > i64::from(i32::MAX);
-    let media_rate: u32 = 0x0001_0000; // 1.0 in 16.16 (rate_integer=1, frac=0).
+pub(crate) struct EditPlan {
+    /// Length of the empty edit in movie ticks (0: none).
+    pub(crate) delay: u64,
+    /// `segment_duration` of the media edit in movie ticks.
+    pub(crate) segment: u64,
+    /// `media_time` of the media edit in media ticks.
+    pub(crate) media_time: i64,
+}
 
-    let mut body = Vec::new();
-    body.push(if use_v1 { 1 } else { 0 }); // version
-    body.extend_from_slice(&[0, 0, 0]); // flags
-    body.extend_from_slice(&(if delay_movie > 0 { 2u32 } else { 1 }).to_be_bytes());
-    if delay_movie > 0 {
-        push_elst_entry(&mut body, use_v1, delay_movie, -1, media_rate);
+impl EditPlan {
+    /// The plan for a finished track, times rounded to the nearest
+    /// movie tick.
+    pub(crate) fn of(t: &TrackState, movie_timescale: u32) -> Option<Self> {
+        let first_pts = t.first_pts_in_ts?;
+        let origin = t.first_dts_in_ts.unwrap_or(first_pts);
+        let start = t.min_pts_in_ts.unwrap_or(first_pts).max(0);
+        let media_time = start.checked_sub(origin)?.max(0);
+        let delay = rescale_round(start as u64, t.media_time_scale, movie_timescale);
+        if delay == 0 && media_time == 0 {
+            return None;
+        }
+        // The presented range, or (packets without timestamps) the media
+        // that is left.
+        let media_span = match t.presentation_end_in_ts {
+            Some(end) => end.saturating_sub(start).max(0) as u64,
+            None => t.cumulative_duration.saturating_sub(media_time as u64),
+        };
+        Some(Self {
+            delay,
+            segment: rescale_round(media_span, t.media_time_scale, movie_timescale),
+            media_time,
+        })
     }
-    push_elst_entry(&mut body, use_v1, segment_movie, media_time, media_rate);
 
-    let elst = wrap_box(b"elst", &body);
-    Some(wrap_box(b"edts", &elst))
+    /// The `edts` box; `elst` version 1 (64-bit fields) when a field
+    /// exceeds the 32-bit range (§8.6.6.2), else version 0.
+    pub(crate) fn edts(&self) -> Vec<u8> {
+        let use_v1 = self.delay > u64::from(u32::MAX)
+            || self.segment > u64::from(u32::MAX)
+            || self.media_time > i64::from(i32::MAX);
+        let media_rate: u32 = 0x0001_0000; // 1.0 in 16.16 (rate_integer=1, frac=0).
+        let mut body = Vec::new();
+        body.push(u8::from(use_v1)); // version
+        body.extend_from_slice(&[0, 0, 0]); // flags
+        body.extend_from_slice(&(if self.delay > 0 { 2u32 } else { 1 }).to_be_bytes());
+        if self.delay > 0 {
+            push_elst_entry(&mut body, use_v1, self.delay, -1, media_rate);
+        }
+        push_elst_entry(&mut body, use_v1, self.segment, self.media_time, media_rate);
+        wrap_box(b"edts", &wrap_box(b"elst", &body))
+    }
 }
 
 /// Append one EditListBox entry (`segment_duration`, `media_time`,
@@ -1633,85 +1680,6 @@ pub(crate) fn default_samples_per_chunk(stream: &StreamInfo) -> u32 {
     }
 }
 
-fn compute_delta(
-    t: &TrackState,
-    packet: &Packet,
-    pts_in_ts: Option<i64>,
-    dts_in_ts: Option<i64>,
-) -> u32 {
-    // Preferred: use packet.duration if present, rescaled to media timescale.
-    if let Some(d) = packet.duration
-        && d > 0
-    {
-        let v = rescale_to_media_ts(d, packet.time_base, t.media_time_scale);
-        if v > 0 {
-            return v as u32;
-        }
-    }
-    // A stated duration of zero is written as zero: the empty sample
-    // that ends a text track lasts no time (§8.6.1.2.1 allows a zero
-    // delta for the last sample).
-    if packet.duration == Some(0) {
-        return 0;
-    }
-    // Otherwise: diff against the previous packet's DTS — decode order,
-    // so reordered (B-frame) PTS cannot produce a bogus delta — or its
-    // PTS when the packets carry no DTS.
-    if let (Some(prev), Some(cur)) = (t.prev_dts_in_ts, dts_in_ts) {
-        let d = cur - prev;
-        if d > 0 {
-            return u32::try_from(d).unwrap_or(u32::MAX);
-        }
-    }
-    if dts_in_ts.is_none()
-        && let (Some(prev), Some(cur)) = (t.prev_pts_in_ts, pts_in_ts)
-    {
-        let d = (cur - prev).max(0);
-        if d > 0 {
-            return d as u32;
-        }
-    }
-    // Fallback: a sensible default based on codec. For audio, use 1 sample
-    // (1 tick at sample_rate time scale, which is wrong but better than 0).
-    1
-}
-
-/// The media time scale that holds a stream's timestamps exactly: for
-/// a time base of `num / den` seconds, ticks of `1 / den` (a stream
-/// tick is `num` of them). A clock finer than 10 MHz would overflow the
-/// 32-bit sample durations of `stts` / `trun` within minutes, and an
-/// unusable time base has no clock at all: both get the 90 kHz one.
-fn time_scale_for(tb: oxideav_core::TimeBase) -> u32 {
-    const FINEST: i64 = 10_000_000;
-    const FALLBACK: u32 = 90_000;
-    let r = tb.as_rational();
-    if r.num <= 0 || r.den <= 0 {
-        return FALLBACK;
-    }
-    let den = r.den / gcd(r.num, r.den);
-    if den > FINEST { FALLBACK } else { den as u32 }
-}
-
-fn gcd(a: i64, b: i64) -> i64 {
-    let (mut a, mut b) = (a.abs(), b.abs());
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    a.max(1)
-}
-
-pub(crate) fn rescale_to_media_ts(value: i64, from_tb: oxideav_core::TimeBase, to_ts: u32) -> i64 {
-    let from_r = from_tb.as_rational();
-    if from_r.den == 0 || to_ts == 0 {
-        return value;
-    }
-    // value * (from.num/from.den) in seconds, * to_ts in ticks.
-    let num = from_r.num as i128 * to_ts as i128;
-    let den = from_r.den as i128;
-    let prod = value as i128 * num;
-    (prod / den) as i64
-}
-
 pub(crate) fn rescale_u64(value: u64, from_ts: u32, to_ts: u32) -> u64 {
     if from_ts == 0 {
         return value;
@@ -1777,9 +1745,9 @@ mod tests {
     #[test]
     fn edts_absent_when_first_pts_zero() {
         let t = track_with_first_pts(Some(0), 48_000);
-        assert!(build_edts(&t, 1000, 1000).is_none());
+        assert!(EditPlan::of(&t, 1000).is_none());
         let none = track_with_first_pts(None, 48_000);
-        assert!(build_edts(&none, 1000, 1000).is_none());
+        assert!(EditPlan::of(&none, 1000).is_none());
     }
 
     #[test]
@@ -1787,7 +1755,7 @@ mod tests {
         // first_pts = 24_000 ticks at 48 kHz = 0.5 s → 500 ticks at movie ts 1000.
         let t = track_with_first_pts(Some(24_000), 48_000);
         let track_dur_movie = 1000u64;
-        let edts = build_edts(&t, 1000, track_dur_movie).expect("edts emitted");
+        let edts = EditPlan::of(&t, 1000).expect("edts emitted").edts();
         // edts wraps elst.
         assert_eq!(&edts[4..8], b"edts");
         let elst = &edts[8..];
@@ -1818,7 +1786,8 @@ mod tests {
         let mut t = track_with_first_pts(Some(1000), 1000);
         t.media_time_scale = 1000;
         let big_dur = (u32::MAX as u64) + 10;
-        let edts = build_edts(&t, 1000, big_dur).expect("edts emitted");
+        t.cumulative_duration = big_dur;
+        let edts = EditPlan::of(&t, 1000).expect("edts emitted").edts();
         let body = &edts[8..][8..];
         assert_eq!(body[0], 1, "version 1 for >32-bit duration");
         // v1 entry = 8+8+4 bytes; entry 2 segment_duration sits at offset 8+20.

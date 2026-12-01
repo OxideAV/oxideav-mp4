@@ -167,7 +167,7 @@ fn decode_deltas_follow_dts_without_durations() {
             )
         })
         .collect();
-    // The first sample has no predecessor (1-tick fallback); every later
-    // delta is the 20-tick DTS step, never the PTS jump back from 80 to 40.
-    assert_eq!(runs, vec![(1, 1), (3, 20)]);
+    // Every delta is the 20-tick step to the next DTS, never the PTS
+    // jump back from 80 to 40; the last sample repeats the one before.
+    assert_eq!(runs, vec![(4, 20)]);
 }
