@@ -231,8 +231,9 @@ Sample-entry FourCCs resolve to these codec ids:
   subtracts the trim point, a dwell (`media_rate_integer = 0`) inserts
   presentation time without consuming media, and multi-segment lists
   hop each mapped media range onto its presentation position
-  (`segment_duration` is rescaled movie→media timescale with
-  saturating 128-bit math; a zero duration is the §8.6.6.1 open-ended
+  (edit boundaries are summed in the movie timescale and each is
+  converted to the nearest media tick, with saturating 128-bit math;
+  a zero duration is the §8.6.6.1 open-ended
   "from `media_time` onwards" form). Media the list never presents —
   decode pre-roll before the first mapped composition time (e.g.
   priming samples ahead of a trim) and ranges excised between
@@ -1651,29 +1652,123 @@ plaintext, for every §10 scheme (`cenc` / `cbc1` / `cens` / `cbcs`,
 full-sample + subsample + pattern + constant-IV shapes) and across
 key-rotation boundaries.
 
-Timestamps are kept as the packets carry them. A track's media
-timescale is the sample rate for audio and the stream's own clock for
-everything else (a `1/12800` stream is written at 12800; a clock finer
-than 10 MHz, or an unusable time base, falls back to 90 kHz), so no
-timestamp is rounded. Media time 0 is the first sample's decode time,
-and an automatic edit list (`edts`/`elst`, ISO/IEC 14496-12 §8.6.5–6)
-puts the samples back where the packets said: an empty edit
+#### Timing
+
+Every packet comes back from a written file with the presentation
+time, decode time and duration it went in with.
+
+**Media timescale** (`mdhd`, ISO/IEC 14496-12 §8.4.2), per track, in
+this order:
+
+1. the caller's choice:
+   `Mp4MuxerOptions::default().with_track_timescale(stream_index, 12288)`;
+2. an audio stream: its sample rate, so a tick is one audio frame;
+3. the stream's own clock, the denominator of its reduced time base —
+   `1/24` → 24, `1001/30000` → 30000, `1/1000` → 1000, `1/90000` →
+   90000 — so every timestamp is a whole number of ticks;
+4. a stream with no usable time base, or one finer than 10 MHz (where
+   a 32-bit sample duration lasts minutes): the smallest power-of-two
+   multiple of its frame rate's numerator that reaches 10000 — 24 →
+   12288, 25 → 12800, 30000/1001 → 30000 — so frames of that rate are
+   whole ticks;
+5. 90000.
+
+**Decode times.** A sample table stores a duration per sample and
+every decode time is the sum of the durations before it (§8.6.1.2), so
+the durations written are the steps between the packets' decode times,
+not the packets' own `duration` fields — which need not add up to the
+timestamps (a millisecond clock at 24000/1001 fps says 42, 42, 41, …;
+variable durations under reordering are presentation-order steps;
+subtitle cues leave gaps). The last sample of a track has no
+successor: it gets its stated duration, else the duration of the
+sample before it, else one frame period when the stream states a
+frame rate, else one tick. A packet without timestamps continues from
+the end of the one before it; timestamps that stand still fall back
+to the stated durations.
+
+**Rounding.** A timestamp that is not a whole number of ticks (only
+possible under a caller-chosen timescale, rule 4 or 5, a packet
+stamped in another time base than its stream, or audio stamped in
+something other than its sample rate) is rounded to the nearest tick
+on its own, and durations are differences of rounded times: the error
+of any timestamp is at most half a tick however long the track, and
+nothing is truncated. A composition offset (`ctts`, `trun`) is the
+rounded presentation time minus the decode time the table gives the
+sample.
+
+**Limits.** `stts` / `trun` durations are 32 bits: a single sample
+longer than 2³² ticks is refused with an error naming the option
+above (at a microsecond clock that is 71 minutes). Track, media and
+movie durations, edit-list fields and `tfdt` switch to their 64-bit
+box versions when a value needs them.
+
+**Edit lists and header durations.** Media time 0 is the first
+sample's decode time, and an automatic edit list (`edts`/`elst`,
+§8.6.5–6) puts the samples back where the packets said: an empty edit
 (`media_time = -1`) when the first presented time is after 0, then one
 edit from the media time of the first presented time — which skips
 decode pre-roll at negative times (audio encoder priming, the decode
 delay of a stream with B-frames) — to the end of the presented range.
 Nothing is written when that mapping is the identity. Version 0
 (32-bit) by default, version 1 for larger values. Controlled by
-`Mp4MuxerOptions::write_edit_list` (default `true`). When an audio
-track gets such an edit list the movie timescale is that track's
-sample rate, so the edit is exact to the audio frame.
+`Mp4MuxerOptions::write_edit_list` (default `true`). The lengths of
+edits are movie-timescale ticks, so the movie timescale (`mvhd`) is
+chosen to hold them exactly: the least common multiple of the media
+timescales of the tracks that get an automatic edit list, taken up to
+millisecond resolution (24 → 1008, 30000 with 48000 → 240000); the
+first such audio track's sample rate when no 32-bit value is a common
+multiple; 1000 when no track gets one. `tkhd` durations are the sum of
+the track's edits, or without an edit list the media duration, to the
+nearest movie tick (§8.3.2); `mvhd` is the longest track; `mdhd` is
+the sum of the sample durations.
 
 The fragmented muxer writes its init segment before the first packet:
 it reserves 64 bytes (a `free` box) in each `trak` and, when a track's
 first fragment is flushed, replaces them by the edit list — open-ended
-(`segment_duration = 0`, §8.6.6.1) — if one is needed. The movie
-timescale of a fragmented file with an audio track is the first audio
-track's sample rate.
+(`segment_duration = 0`, §8.6.6.1) — if one is needed. Not knowing
+which tracks will need one, its movie timescale is the common multiple
+of all the media timescales (or the first audio track's sample rate,
+or 1000 with automatic edit lists off). Each fragment's `tfdt` is the
+decode time of its first sample: where a fragment went out before the
+next packet of a track arrived, and that packet turns out later than
+the last sample's stated duration said, the `tfdt` extends that sample
+(§8.8.12.1). A trailing sample whose packet stated no duration is
+not guessed at: it waits for the next fragment.
+
+Measured by `tests/blackbox_timing.rs` (`ffmpeg` / `ffprobe` 9.0.1 and
+`mpv` 0.41 as black-box tools): synthetic timelines laid over real
+H.264 and AAC packets — 23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60
+and 120 fps; packets stamped one tick a frame (`1/24`, `1001/30000`),
+in `1/1000`, in `1/90000` and in `1/30000`-style clocks; constant and
+variable frame durations; with and without decode-order reordering;
+with and without stated durations; no audio, AAC at 44.1 kHz and at
+48 kHz; a start delay; 1 frame to 1 minute (2 hours with
+`OXIDEAV_MP4_TIMING_LONG=1`); progressive, faststart and fragmented
+(by time and by key frame). For each file the black-box reader's
+per-packet report (`-show_packets`: pts, dts, duration, compared as
+exact rationals, never as rounded seconds) and its `r_frame_rate` /
+`avg_frame_rate` for a constant rate must equal what went in; so must
+this crate's own demuxer; and so must both again after a black-box
+stream copy of the file (ours → black-box remux → black-box reader and
+ours). All 1630 timelines are exact, and so are the 15 two-hour
+ones of the long run (up to 864 000 video frames and 337 500 audio
+packets a file, held to the black-box reader and this crate's
+demuxer).
+
+| | before | after |
+|---|---|---|
+| timelines read back exact by every reader | 986 of 1630 | 1630 of 1630 |
+| black-box reader, file as written | 1036 | 1630 |
+| this crate's demuxer, file as written | 986 | 1630 |
+| constant rate reported as the frame rate | 1051 of 1150 | 1150 of 1150 |
+
+What was wrong before, by size: decode times summed from stated
+durations (every rounded clock, every variable-rate stream with
+reordering), one-tick durations for packets that state none, start
+delays truncated to milliseconds on the way in and again on the way
+out. `tests/timing_exact.rs` runs 3200 such timelines through this
+crate's demuxer without tools, and checks the header and edit-list
+fields byte by byte.
 
 Explicit per-track edit lists: `Mp4MuxerOptions::track_edit_lists` (a
 list of `TrackEditList` records, each a `stream_index` plus
@@ -1689,7 +1784,9 @@ This is the write-side dual of `Mp4Demuxer::edit_list`: a remuxer
 carries a source's elst across by feeding the demuxed slice straight
 back in (mind the §8.6.6.3 unit split — `segment_duration` is in the
 movie timescale; set `Mp4MuxerOptions::movie_timescale` to the
-source's). The same option drives
+source's — left unset next to explicit edit lists it is the sample
+rate of an audio track with an automatic edit list, in a fragmented
+file of the first audio track, else 1000). The same option drives
 the fragmented muxer's init segment: the list is written into the
 init-`moov` trak, where the §8.6.6.1 zero-`segment_duration` form is
 the idiomatic choice ("the edit provides the offset for the movie and
@@ -1748,9 +1845,8 @@ the init segment; without it the edit is written open-ended
 back and fills both in, so a stream cut before its trailer still
 carries the priming (a zeroed item reads as no item). `Mp4MuxerOptions::movie_timescale` sets the `mvhd` timescale; left
 unset it is the sample rate of the first track with a gapless edit
-list (so that edit list is sample-exact on its own), else that of an
-audio track with an automatic edit list (in a fragmented file: of the
-first audio track), and 1000 otherwise. `BrandPreset::M4a` writes the `M4A ` major brand: a
+list (so that edit list is sample-exact on its own), else the one the
+automatic edit lists ask for (see Timing above), and 1000 otherwise. `BrandPreset::M4a` writes the `M4A ` major brand: a
 black-box reader (run by `tests/gapless_mux.rs` when installed)
 reports the written priming / valid / remainder for the edit list
 alone, the item alone and both together, and consults the item only
@@ -1920,7 +2016,9 @@ samples are flushed, then one standalone gap fragment
 media timescale) — per §8.8.8.1 the traf has no `trun` and no `mdat`
 follows. The track's running decode time advances by the gap, so
 subsequent fragments' `tfdt` (and the next `sidx`'s earliest
-presentation time) land after it. The gap fragment consumes a
+presentation time) land after it — packets whose own timestamps
+already skip the gap stay where they say, packets that carry on as if
+nothing was inserted are moved past it. The gap fragment consumes a
 `mfhd.sequence_number` but gets no `styp` / `sidx` / `tfra` entry (a
 timeline artefact, not an addressable segment). Per §8.8.7.1
 ("It is an error to make a presentation that has both edit lists in
