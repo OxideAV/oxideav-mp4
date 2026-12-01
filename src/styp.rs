@@ -79,7 +79,7 @@ pub fn build_styp(major_brand: [u8; 4], compatible_brands: &[[u8; 4]]) -> Vec<u8
 ///
 /// Most DASH/CMAF segments leave `minor_version = 0` (see [`build_styp`]);
 /// this entry point exists for parity with the §4.3 `ftyp` shape so a
-/// caller round-tripping a parsed [`oxideav_mov::styp::Styp`]
+/// caller round-tripping a parsed `oxideav_mov::styp::Styp`
 /// (`major + minor + compat`) can re-emit the same byte sequence.
 ///
 /// The function never fails — all inputs are valid by construction. The

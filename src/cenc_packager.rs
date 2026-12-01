@@ -14,7 +14,7 @@
 //!   8..16, so distinct top halves guarantee non-overlapping keystreams
 //!   across samples under one key; under CBC each IV is simply unique;
 //! * the active `seig` override for **key rotation**
-//!   ([`Self::rotate_key`]): once rotated, every subsequent sample of
+//!   ([`CencFragmentPackager::rotate_key`]): once rotated, every subsequent sample of
 //!   the track is encrypted under the new key and mapped — via the
 //!   fragment-local `sgpd('seig')` + `sbgp('seig')` the muxer emits
 //!   (§6 + §8.9.4) — to a group entry naming the new `KID`, so the file

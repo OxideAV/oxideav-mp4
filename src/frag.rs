@@ -312,12 +312,12 @@ pub(crate) fn open_fragmented(
 }
 
 /// Build a [`FragmentedMuxer`] directly — same construction as
-/// [`open_fragmented`] but returns the concrete type so callers can
+/// `open_fragmented` but returns the concrete type so callers can
 /// reach the inherent methods (notably
 /// [`FragmentedMuxer::write_fragmented_segment_with_styp`]) that aren't
 /// part of the [`Muxer`] trait.
 ///
-/// The `Box<dyn Muxer>` form returned by [`open_fragmented`] is what the
+/// The `Box<dyn Muxer>` form returned by `open_fragmented` is what the
 /// registry uses; this typed form is for callers driving CMAF / DASH
 /// segment emission themselves.
 pub fn open_fragmented_typed(
@@ -981,13 +981,8 @@ impl FragmentedMuxer {
     /// zero-length list. See [`crate::styp::build_styp`] for the
     /// stateless byte-builder this method threads through.
     ///
-    /// Errors only when [`Self::has_random_access_indexes_enabled`] is
-    /// false **and** the configured `frag_options.styp` is also `None`
-    /// **and** the writer hasn't been told to emit a styp — i.e. when
-    /// emitting a styp would still leave the segment without one of the
-    /// surrounding boxes the override implies. Today the method never
-    /// errors: it merely records the override and the next flush emits
-    /// the styp unconditionally.
+    /// The method never errors: it records the override and the next
+    /// flush emits the styp unconditionally.
     pub fn write_fragmented_segment_with_styp(
         &mut self,
         major_brand: [u8; 4],
@@ -1270,8 +1265,8 @@ impl FragmentedMuxer {
     /// Calling it with no pending samples is a no-op.
     ///
     /// The init segment must already have been written with
-    /// [`Muxer::write_header`](oxideav_core::Muxer::write_header). Call
-    /// [`Muxer::write_trailer`](oxideav_core::Muxer::write_trailer) when the
+    /// [`Muxer::write_header`]. Call
+    /// [`Muxer::write_trailer`] when the
     /// stream is complete.
     pub fn flush_fragment(&mut self) -> Result<()> {
         self.flush_fragment_inner(false)

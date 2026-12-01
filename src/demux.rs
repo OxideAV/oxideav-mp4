@@ -2411,7 +2411,7 @@ pub struct CsgpBox {
     /// `index_msb_indicates_fragment_local_description` — flag layout
     /// **bit 7** (`flags & 0x80`). When set (legal only inside a `traf`),
     /// the most-significant bit of each `sample_group_description_index`,
-    /// at the field's [`index_field_bits`] width, is a *source selector*
+    /// at the field's [`Self::index_field_bits`] width, is a *source selector*
     /// rather than part of the index value: MSB = 0 → the index refers to
     /// the `trak`/`moov`-level `sgpd` (global); MSB = 1 → it refers to the
     /// fragment-local `sgpd` inside the enclosing `traf`. When clear, the
@@ -2423,7 +2423,7 @@ pub struct CsgpBox {
     /// Bit width (`4`, `8`, `16`, or `32`) of each
     /// `sample_group_description_index` field on disk — `4 << index_size_code`
     /// where `index_size_code = flags & 0x3`. The MSB convention of
-    /// [`index_msb_indicates_fragment_local_description`] locates the
+    /// [`Self::index_msb_indicates_fragment_local_description`] locates the
     /// source-selector bit at position `index_field_bits - 1`, so a
     /// resolver needs this to mask it correctly.
     pub index_field_bits: u8,
@@ -2529,7 +2529,7 @@ impl CsgpBox {
     ///   never exceeds the track's real sample count.
     ///
     /// Each emitted index is run through the box's MSB convention via
-    /// [`resolve_csgp_index`], so fragment-local vs global selection is
+    /// `resolve_csgp_index`, so fragment-local vs global selection is
     /// already split out (see
     /// [`CsgpBox::index_msb_indicates_fragment_local_description`]).
     pub fn resolve_samples(&self, total_samples: usize) -> Vec<CsgpResolvedIndex> {
@@ -5655,7 +5655,7 @@ pub fn build_idat_box(data: &[u8]) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 /// Serialise one [`ItemProperty`] into a complete property box (header +
-/// body). The inverse of [`parse_item_property`]; the `ItemFullProperty`
+/// body). The inverse of `parse_item_property`; the `ItemFullProperty`
 /// types (`ispe` / `pixi` / `rloc` / `auxC`) emit the 4-byte FullBox
 /// version/flags preamble (version 0, flags 0 — `auxC` likewise writes
 /// flags 0). [`ItemProperty::Other`] re-emits its preserved bytes verbatim.
@@ -5836,7 +5836,7 @@ pub fn build_iprp_box(p: &ItemProperties) -> Option<Vec<u8>> {
 /// [`EntityToGroup`]. The box type is the record's `grouping_type`; the
 /// body is the 4-byte FullBox preamble (version 0, flags 0) + `group_id`
 /// (u32) + `num_entities_in_group` (u32) + the `entity_id` array. The
-/// byte-exact inverse of [`parse_entity_to_group`].
+/// byte-exact inverse of `parse_entity_to_group`.
 pub fn build_entity_to_group_box(g: &EntityToGroup) -> Vec<u8> {
     let mut body = vec![0u8; 4]; // FullBox(0, 0)
     body.extend_from_slice(&g.group_id.to_be_bytes());
@@ -6294,7 +6294,7 @@ fn parse_tsel(body: &[u8], t: &mut Track) {
 }
 
 /// Serialise a `cprt` (CopyrightBox, ISO/IEC 14496-12 §8.10.2) — the
-/// byte-exact inverse of [`parse_cprt`] (FullBox version 0, flags 0).
+/// byte-exact inverse of `parse_cprt` (FullBox version 0, flags 0).
 ///
 /// Layout: 4-byte FullBox preamble, then the 16-bit packed `language`
 /// word (bit 15 pad, three 5-bit ISO 639-2/T characters each `ASCII -
@@ -6326,7 +6326,7 @@ pub fn build_cprt_box(language: &[u8; 3], notice: &str) -> Option<Vec<u8>> {
 }
 
 /// Serialise a `kind` (KindBox, ISO/IEC 14496-12 §8.10.4) — the byte-exact
-/// inverse of [`parse_kind`] (FullBox version 0, flags 0).
+/// inverse of `parse_kind` (FullBox version 0, flags 0).
 ///
 /// Layout: 4-byte FullBox preamble, then two NUL-terminated UTF-8 C
 /// strings — the `schemeURI` then the `value` (§8.10.4.2). The `value`
@@ -6351,7 +6351,7 @@ pub fn build_kind_box(scheme_uri: &str, value: &str) -> Option<Vec<u8>> {
 }
 
 /// Serialise a `tsel` (TrackSelectionBox, ISO/IEC 14496-12 §8.10.3) — the
-/// byte-exact inverse of [`parse_tsel`] (FullBox version 0, flags 0).
+/// byte-exact inverse of `parse_tsel` (FullBox version 0, flags 0).
 ///
 /// Layout: 4-byte FullBox preamble, then the 32-bit signed `switch_group`
 /// (§8.10.3.3), then the `attribute_list` as a sequence of 4-byte FourCCs
@@ -6574,7 +6574,7 @@ fn parse_stsg(body: &[u8]) -> Option<SubTrackSampleGroup> {
 }
 
 /// Serialise an `stsg` (SubTrackSampleGroupBox, ISO/IEC 14496-12 §8.14.6)
-/// — the byte-exact inverse of [`parse_stsg`] (FullBox version 0, flags 0).
+/// — the byte-exact inverse of `parse_stsg` (FullBox version 0, flags 0).
 ///
 /// Layout: 4-byte FullBox preamble, 4-byte `grouping_type` FourCC, 2-byte
 /// big-endian `item_count` (= `indices.len()`), then `item_count` 4-byte
@@ -6595,7 +6595,7 @@ pub fn build_stsg_box(grouping_type: &[u8; 4], indices: &[u32]) -> Option<Vec<u8
 }
 
 /// Serialise an `stri` (SubTrackInformationBox, ISO/IEC 14496-12 §8.14.4)
-/// — the byte-exact inverse of [`parse_stri`] (FullBox version 0, flags 0).
+/// — the byte-exact inverse of `parse_stri` (FullBox version 0, flags 0).
 ///
 /// Layout: 4-byte FullBox preamble, 2-byte signed `switch_group`, 2-byte
 /// signed `alternate_group`, 4-byte unsigned `sub_track_ID`, then the
@@ -6628,7 +6628,7 @@ pub fn build_stri_box(
 /// (§8.14.6) per `(grouping_type, indices)` pair, in supplied order. When
 /// `sample_groups` is empty no `strd` is emitted (the box is optional and
 /// would otherwise be a content-free container). The result re-parses
-/// through [`parse_strk`] to the same sub-track record.
+/// through `parse_strk` to the same sub-track record.
 ///
 /// Returns `None` if any sample group's index list exceeds the 16-bit
 /// `item_count` cap (propagated from [`build_stsg_box`]).
@@ -6745,7 +6745,7 @@ fn parse_tref(body: &[u8], t: &mut Track) -> Result<()> {
 
 /// Serialise a `tref` (TrackReferenceBox, ISO/IEC 14496-12 §8.3.3) from a
 /// list of `(reference_type, track_IDs)` pairs — the byte-exact inverse of
-/// [`parse_tref`].
+/// `parse_tref`.
 ///
 /// The outer `tref` is a plain container box (no FullBox version/flags).
 /// Each pair becomes one `TrackReferenceTypeBox` whose FourCC is the
@@ -6756,7 +6756,7 @@ fn parse_tref(body: &[u8], t: &mut Track) -> Result<()> {
 /// uniqueness — that is the caller's responsibility.
 ///
 /// Per §8.3.3.3 a `track_ID` is "never zero"; a pair carrying a zero ID is
-/// rejected (a zero would be silently dropped by [`parse_tref`], breaking
+/// rejected (a zero would be silently dropped by `parse_tref`, breaking
 /// round-trip). An empty `track_IDs` array for a type is permitted (the
 /// box is legal but references nothing). Returns `None` if any pair
 /// carries a zero `track_ID`.
@@ -6843,7 +6843,7 @@ fn parse_trgr(body: &[u8], t: &mut Track) -> Result<()> {
 
 /// Serialise a `trgr` (TrackGroupBox, ISO/IEC 14496-12 §8.3.4) from a list
 /// of `(track_group_type, track_group_id)` pairs — the byte-exact inverse
-/// of [`parse_trgr`].
+/// of `parse_trgr`.
 ///
 /// The outer `trgr` is a plain container box (no FullBox preamble). Each
 /// pair becomes one `TrackGroupTypeBox` whose FourCC is the
