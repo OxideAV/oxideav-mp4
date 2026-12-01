@@ -1194,8 +1194,8 @@ pub struct TfraRecord {
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct TfraEntry {
-    /// Decoding time of the random-access sample in the track's media
-    /// timescale (NOT the movie timescale).
+    /// Presentation time of the random-access sample (§8.8.10.3) in
+    /// the track's media timescale (NOT the movie timescale).
     pub time: u64,
     /// File offset of the `moof` box containing the sample.
     pub moof_offset: u64,
@@ -3211,15 +3211,24 @@ fn build_elst_timeline(
 ) -> ElstTimeline {
     let leading_shift = elst_leading_media_time(elst);
     let mut segments: Vec<ElstMappedSegment> = Vec::new();
-    let mut pres: i128 = 0;
+    // Movie ticks to the nearest media tick. The edits are summed in
+    // movie ticks and each boundary converted on its own, so rounding
+    // does not accumulate from one edit to the next.
+    let to_media = |movie: u128| -> i64 {
+        if movie_timescale == 0 {
+            return 0;
+        }
+        let scale = u128::from(movie_timescale);
+        let d = movie
+            .saturating_mul(u128::from(media_timescale))
+            .saturating_add(scale / 2)
+            / scale;
+        i64::try_from(d).unwrap_or(i64::MAX)
+    };
+    let mut pres_movie: u128 = 0;
     for e in elst {
-        let dur_media: i64 = if movie_timescale > 0 {
-            let d = (e.segment_duration as u128).saturating_mul(media_timescale as u128)
-                / movie_timescale as u128;
-            i64::try_from(d).unwrap_or(i64::MAX)
-        } else {
-            0
-        };
+        let start = to_media(pres_movie);
+        pres_movie = pres_movie.saturating_add(u128::from(e.segment_duration));
         let rate_integer = (e.media_rate >> 16) as i16;
         if e.media_time == -1 || rate_integer == 0 {
             // Empty edit or dwell: presentation time advances, no
@@ -3227,15 +3236,13 @@ fn build_elst_timeline(
             // composition instant `media_time` — repeating a frame is
             // a renderer concern; at the container layer it inserts
             // presentation time exactly like an empty edit.)
-            pres = pres.saturating_add(dur_media as i128);
             continue;
         }
         segments.push(ElstMappedSegment {
-            pres_start: i64::try_from(pres).unwrap_or(i64::MAX),
+            pres_start: start,
             media_start: e.media_time,
-            dur: dur_media,
+            dur: to_media(pres_movie).saturating_sub(start),
         });
-        pres = pres.saturating_add(dur_media as i128);
     }
     // Media-monotonicity: non-decreasing media_start AND
     // non-decreasing delta across successive segments (see type docs).
