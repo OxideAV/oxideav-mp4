@@ -505,6 +505,7 @@ pub fn exercise_demux(data: &[u8]) {
     if data.len() < 8 {
         return;
     }
+    exercise_open_modes(data);
     let rs: Box<dyn ReadSeek> = Box::new(Cursor::new(data.to_vec()));
     let Ok(mut dmx) = oxideav_mp4::demux::open_typed(rs, &NullCodecResolver) else {
         return;
@@ -606,6 +607,89 @@ pub fn exercise_demux(data: &[u8]) {
         for target in [i64::MIN, -1, pick % 100_000, pick, i64::MAX] {
             if dmx.seek_to(i, target).is_ok() {
                 let _ = dmx.next_packet();
+            }
+        }
+    }
+}
+
+/// A regular movie's sample tables are read on demand; any other is
+/// expanded into a record per sample at open. The two must be
+/// indistinguishable: the same streams, the same packets in the same
+/// order, the same landing for a seek and the same packets after it.
+/// Panics where they differ.
+pub fn exercise_open_modes(data: &[u8]) {
+    let open = |expanded: bool| {
+        let rs: Box<dyn ReadSeek> = Box::new(Cursor::new(data.to_vec()));
+        if expanded {
+            oxideav_mp4::demux::open_typed_expanded(rs, &NullCodecResolver)
+        } else {
+            oxideav_mp4::demux::open_typed(rs, &NullCodecResolver)
+        }
+    };
+    let (mut a, mut b) = match (open(false), open(true)) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(_), Err(_)) => return,
+        (a, b) => panic!(
+            "open modes: one opens, the other does not: {:?} / {:?}",
+            a.err().map(|e| e.to_string()),
+            b.err().map(|e| e.to_string())
+        ),
+    };
+    assert_eq!(
+        format!("{:?}", a.streams()),
+        format!("{:?}", b.streams()),
+        "open modes: streams"
+    );
+    assert_eq!(a.chapters().len(), b.chapters().len(), "open modes: chapters");
+    let brief = |r: oxideav_core::Result<oxideav_core::Packet>| match r {
+        Ok(p) => format!(
+            "s{} pts {:?} dts {:?} dur {:?} key {} discard {} len {}",
+            p.stream_index,
+            p.pts,
+            p.dts,
+            p.duration,
+            p.flags.keyframe,
+            p.flags.discard,
+            p.data.len()
+        ),
+        Err(e) => format!("error (eof {})", e.is_eof()),
+    };
+    for k in 0..MAX_PACKETS_PER_INPUT {
+        let (pa, pb) = (brief(a.next_packet()), brief(b.next_packet()));
+        assert_eq!(pa, pb, "open modes: packet {k}");
+        if pa == "error (eof true)" {
+            break;
+        }
+    }
+    let pick = data
+        .iter()
+        .fold(0i64, |x, &y| x.wrapping_mul(131).wrapping_add(i64::from(y)));
+    for i in 0..a.streams().len() as u32 {
+        for target in [
+            i64::MIN,
+            -1,
+            0,
+            pick % 1000,
+            pick % 100_000,
+            pick % 10_000_000,
+            pick,
+            i64::MAX,
+        ] {
+            let (ra, rb) = (a.seek_to(i, target), b.seek_to(i, target));
+            assert_eq!(
+                ra.as_ref().ok(),
+                rb.as_ref().ok(),
+                "open modes: stream {i} seek to {target}"
+            );
+            if ra.is_err() {
+                continue;
+            }
+            for k in 0..6 {
+                assert_eq!(
+                    brief(a.next_packet()),
+                    brief(b.next_packet()),
+                    "open modes: stream {i} packet {k} after a seek to {target}"
+                );
             }
         }
     }

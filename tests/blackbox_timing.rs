@@ -16,6 +16,8 @@
 //! timelines, `OXIDEAV_MP4_TIMING_KEEP=1` keeps the files and
 //! `OXIDEAV_MP4_TIMING_OUT=<file>` receives one line per case.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -725,6 +727,16 @@ fn run_case(dir: &Path, case: &Case, clips: &Clips, serial: usize) -> Vec<String
             match ours(&path) {
                 Ok(got) => issues.extend(compare("self", &tl, case, &got, false, (0, 1))),
                 Err(e) => issues.push(format!("self: {e}")),
+            }
+            // Read on demand or expanded at open, the file must look
+            // the same (the longest ones are left to the packet
+            // comparison above).
+            if case.frames <= 10_000
+                && let Err(e) = std::fs::read(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|bytes| common::open_modes_agree(&bytes, 25))
+            {
+                issues.push(format!("open modes: {e}"));
             }
             // ours → black-box copy → both readers. The copy is held to
             // the timeline too (it may move the whole presentation to

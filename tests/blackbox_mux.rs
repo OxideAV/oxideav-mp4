@@ -13,6 +13,8 @@
 //! Skips when the tools are absent. `OXIDEAV_MP4_MATRIX=<substring>`
 //! restricts the run; `OXIDEAV_MP4_MATRIX_KEEP=1` keeps the files.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -591,6 +593,12 @@ fn run_source(dir: &Path, name: &str, ext: &str, args: &str, mpv: bool) -> Outco
             None => issues.push(format!("{tag}: decoder failed")),
         }
         // This crate reads its own file back to the same packets.
+        if let Err(e) = std::fs::read(&out)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| common::open_modes_agree(&bytes, 25))
+        {
+            issues.push(format!("{name}/{mode}: open modes: {e}"));
+        }
         match demux(&out) {
             Ok((_, again)) => {
                 let key = |p: &Packet| {

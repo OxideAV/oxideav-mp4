@@ -19,10 +19,19 @@ fn main() {
     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     let mib = size as f64 / (1024.0 * 1024.0);
     let ctx = RuntimeContext::new();
-    let file = std::fs::File::open(&path).expect("open file");
+    // `mp4time <file> memory` reads the file into memory first, which
+    // takes the system calls out of the picture.
+    let input: Box<dyn oxideav_core::ReadSeek> =
+        if std::env::args().nth(2).as_deref() == Some("memory") {
+            Box::new(std::io::Cursor::new(
+                std::fs::read(&path).expect("read file"),
+            ))
+        } else {
+            Box::new(std::fs::File::open(&path).expect("open file"))
+        };
 
     let t = Instant::now();
-    let mut d = oxideav_mp4::demux::open(Box::new(file), &ctx.codecs).expect("open mp4");
+    let mut d = oxideav_mp4::demux::open(input, &ctx.codecs).expect("open mp4");
     let open_ms = t.elapsed().as_secs_f64() * 1e3;
 
     let t = Instant::now();

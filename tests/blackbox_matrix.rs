@@ -16,6 +16,8 @@
 //! `OXIDEAV_MP4_MATRIX=<substring>` restricts the run to matching case
 //! names; `OXIDEAV_MP4_MATRIX_KEEP=1` keeps the generated files.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1129,6 +1131,13 @@ fn run_case(dir: &Path, case: &Case) -> Outcome {
         Err(e) => return Outcome::Fail(vec![format!("demux: {e}")]),
     };
     let mut issues = compare(case, &theirs, &ours);
+    // Read on demand or expanded at open, the file must look the same.
+    if let Err(e) = std::fs::read(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| common::open_modes_agree(&bytes, 25))
+    {
+        issues.push(format!("open modes: {e}"));
+    }
     if case.name.starts_with("chapters") && ours.chapters != ["One", "Two"] {
         issues.push(format!("chapters: {:?}", ours.chapters));
     }
