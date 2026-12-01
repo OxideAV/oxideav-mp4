@@ -159,6 +159,70 @@ pub(crate) struct Stamped {
     pub(crate) provisional: u32,
 }
 
+/// Units of one time base to ticks of one timescale: `mul / div`,
+/// reduced.
+#[derive(Clone, Copy, Debug)]
+struct Conversion {
+    tb: TimeBase,
+    mul: i128,
+    div: i128,
+    /// The time base is no clock (zero or negative): values are ticks.
+    identity: bool,
+    /// Both factors fit 31 bits: values that do too convert in 64-bit
+    /// arithmetic.
+    small: bool,
+}
+
+impl Conversion {
+    fn new(tb: TimeBase, scale: u32) -> Self {
+        let r = tb.as_rational();
+        if r.num <= 0 || r.den <= 0 || scale == 0 {
+            return Self {
+                tb,
+                mul: 1,
+                div: 1,
+                identity: true,
+                small: true,
+            };
+        }
+        let mul = i128::from(r.num) * i128::from(scale);
+        let div = i128::from(r.den);
+        let g = {
+            let (mut a, mut b) = (mul, div);
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            a.max(1)
+        };
+        let (mul, div) = (mul / g, div / g);
+        Self {
+            tb,
+            mul,
+            div,
+            identity: false,
+            small: mul < (1 << 31) && div < (1 << 31),
+        }
+    }
+
+    /// `value` in ticks, to the nearest (halves up).
+    fn tick(&self, value: i64) -> Result<i64> {
+        if self.identity {
+            return Ok(value);
+        }
+        if self.small && (-(1 << 30)..(1 << 30)).contains(&value) {
+            let (mul, div) = (self.mul as i64, self.div as i64);
+            return Ok(if div == 1 {
+                value * mul
+            } else {
+                (2 * value * mul + div).div_euclid(2 * div)
+            });
+        }
+        mul_div_round(i128::from(value), self.mul, self.div)
+            .and_then(|t| i64::try_from(t).ok())
+            .ok_or_else(|| Error::invalid("mp4 muxer: timestamp out of range"))
+    }
+}
+
 /// The decode timeline of one track being written.
 #[derive(Clone, Debug)]
 pub(crate) struct TrackClock {
@@ -170,6 +234,8 @@ pub(crate) struct TrackClock {
     origin: Option<i64>,
     /// Final duration of the sample before `last`.
     settled: Option<u32>,
+    /// The conversion of the time base seen last.
+    conversion: Conversion,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -200,6 +266,7 @@ impl TrackClock {
             last: None,
             origin: None,
             settled: None,
+            conversion: Conversion::new(stream.time_base, scale),
         }
     }
 
@@ -208,51 +275,48 @@ impl TrackClock {
         self.origin
     }
 
-    /// `value` units of `tb` in ticks, to the nearest. A time base that
-    /// is no clock (zero or negative) leaves the value as it is.
-    pub(crate) fn tick_of(&self, value: i64, tb: TimeBase) -> Result<i64> {
-        let r = tb.as_rational();
-        if r.num <= 0 || r.den <= 0 || self.scale == 0 {
-            return Ok(value);
+    /// The conversion for `tb`, computed once per run of packets on
+    /// the same time base.
+    fn conversion(&mut self, tb: TimeBase) -> Conversion {
+        if self.conversion.tb != tb {
+            self.conversion = Conversion::new(tb, self.scale);
         }
-        i128::from(r.num)
-            .checked_mul(i128::from(self.scale))
-            .and_then(|num| mul_div_round(i128::from(value), num, i128::from(r.den)))
-            .and_then(|t| i64::try_from(t).ok())
-            .ok_or_else(|| Error::invalid("mp4 muxer: timestamp out of range"))
+        self.conversion
     }
 
     /// Place one packet on the timeline.
     pub(crate) fn push(&mut self, packet: &Packet) -> Result<Stamped> {
+        let range = || Error::invalid("mp4 muxer: timestamp out of range");
         let tb = packet.time_base;
+        let conv = self.conversion(tb);
         let given = packet.dts.or(packet.pts);
         let duration = packet.duration.filter(|&d| d >= 0);
+        // The nearest tick to this packet's own decode time, when it
+        // has one.
+        let own = given.map(|v| conv.tick(v)).transpose()?;
         let (value, tick, prev_delta) = match self.last {
-            None => {
-                let value = given.unwrap_or(0);
-                (Some(value), self.tick_of(value, tb)?, None)
-            }
+            None => (Some(given.unwrap_or(0)), own.unwrap_or(0), None),
             Some(last) => {
                 // Where this packet sits: its own decode time, else the
                 // end of the packet before it.
-                let continued = match (last.value, last.duration) {
-                    (Some(v), Some(d)) if given.is_none() => {
-                        v.checked_add(d).map(|end| (end, last.tb))
-                    }
-                    _ => None,
+                let at = match (given, own) {
+                    (Some(v), Some(tick)) => Some((v, tb, tick)),
+                    _ => match (last.value, last.duration) {
+                        (Some(v), Some(d)) => {
+                            let end = v.checked_add(d).ok_or_else(range)?;
+                            let lconv = self.conversion(last.tb);
+                            Some((end, last.tb, lconv.tick(end)?))
+                        }
+                        _ => None,
+                    },
                 };
-                let at = given.map(|v| (v, tb)).or(continued);
-                let candidate = match at {
-                    Some((v, vtb)) => {
-                        let tick = self.tick_of(v, vtb)?;
-                        let advances = match last.value {
-                            Some(lv) if last.tb == vtb => v > lv,
-                            _ => tick > last.tick,
-                        };
-                        (advances && tick >= last.tick).then_some((v, vtb, tick))
-                    }
-                    None => None,
-                };
+                let candidate = at.filter(|&(v, vtb, tick)| {
+                    let advances = match last.value {
+                        Some(lv) if last.tb == vtb => v > lv,
+                        _ => tick > last.tick,
+                    };
+                    advances && tick >= last.tick
+                });
                 match candidate {
                     Some((v, vtb, tick)) => {
                         let delta = u32::try_from(tick - last.tick).map_err(|_| {
@@ -272,7 +336,7 @@ impl TrackClock {
                         let tick = last
                             .tick
                             .checked_add(i64::from(last.provisional))
-                            .ok_or_else(|| Error::invalid("mp4 muxer: timestamp out of range"))?;
+                            .ok_or_else(range)?;
                         (given, tick, Some(last.provisional))
                     }
                 }
@@ -284,24 +348,31 @@ impl TrackClock {
         if let Some(d) = prev_delta {
             self.settled = Some(d);
         }
-        // The duration to write if this is the last sample.
-        let provisional = match (duration, value) {
-            (Some(d), Some(v)) => {
-                let end = v
-                    .checked_add(d)
-                    .ok_or_else(|| Error::invalid("mp4 muxer: timestamp out of range"))?;
-                let span = self.tick_of(end, tb)? - self.tick_of(v, tb)?;
-                u32::try_from(span).unwrap_or(u32::MAX)
-            }
-            (Some(d), None) => u32::try_from(self.tick_of(d, tb)?).unwrap_or(u32::MAX),
-            (None, _) => self.settled.or(self.frame_ticks).unwrap_or(1),
+        // The nearest tick to the end of this packet, and from it the
+        // duration to write if this is the last sample.
+        let end = match (duration, value) {
+            (Some(d), Some(v)) => Some(conv.tick(v.checked_add(d).ok_or_else(range)?)?),
+            _ => None,
         };
-        let pts = packet.pts.map(|p| self.tick_of(p, tb)).transpose()?;
+        let provisional = match (duration, value, end) {
+            (Some(_), Some(v), Some(end)) => {
+                let start = match own {
+                    Some(t) if given == Some(v) => t,
+                    _ => conv.tick(v)?,
+                };
+                u32::try_from(end - start).unwrap_or(u32::MAX)
+            }
+            (Some(d), _, _) => u32::try_from(conv.tick(d)?).unwrap_or(u32::MAX),
+            (None, _, _) => self.settled.or(self.frame_ticks).unwrap_or(1),
+        };
+        let pts = match packet.pts {
+            Some(p) if Some(p) == given => own,
+            Some(p) => Some(conv.tick(p)?),
+            None => None,
+        };
         let stated_end = match (packet.pts, duration) {
-            (Some(p), Some(d)) => p
-                .checked_add(d)
-                .map(|end| self.tick_of(end, tb))
-                .transpose()?,
+            (Some(p), Some(_)) if Some(p) == value => end,
+            (Some(p), Some(d)) => Some(conv.tick(p.checked_add(d).ok_or_else(range)?)?),
             _ => None,
         };
         self.last = Some(Last {
