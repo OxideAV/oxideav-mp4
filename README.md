@@ -2155,7 +2155,7 @@ times each stage. Medians of 3–5 runs on a shared, loaded machine
 
 | Stage | Before | After |
 |---|---|---|
-| `open`, progressive, 2 M samples | 140 ms | 25–49 ms |
+| `open`, progressive, 2 M samples | 140 ms | 25–49 ms (9 ms since tables are read on demand) |
 | `seek_to`, progressive, per seek | 902 µs | 1.1 µs |
 | `seek_to`, fragmented, per seek | 155 µs | 0.17 µs |
 | open + read every packet, `std::fs::File`, progressive | 2996 ms | 111–141 ms |
@@ -2193,12 +2193,57 @@ describe the interleave and nothing finer) and
 bits a sample when the sizes fit). Both are off by default: one chunk
 per video sample and `stsz` are the shapes every reader handles.
 
-A demuxer holds one 56-byte record per packet it will deliver, so a
-file's packet count — not its size — sets the memory an open takes.
-The sample tables are expanded at `open`, not walked lazily; what is
-no longer expanded is a constant-size table of uncompressed audio (one
-table sample per audio frame), which is delivered 1024 frames a
-packet.
+A movie whose samples all sit in its sample tables (no movie
+fragments) is read from those tables as packets are asked for: `open`
+keeps the tables as the file states them — run-length where the file
+is (4 bytes a sample of varying size, 8 or 12 a run of durations,
+offsets or chunks) — and a cursor per track, and the tracks are merged
+into file order a packet at a time. A seek places every cursor by
+table arithmetic (time-to-sample runs → sample, sample-to-chunk runs →
+chunk, chunk offset plus the sizes before it in the chunk), with a
+per-stream list of sync samples built on the stream's first seek. The
+packets, their order, and where a seek lands are those of the expanded
+tables: `tests/on_demand.rs`, the three black-box matrices and the
+`demux` fuzz target open every file both ways and compare. Two kinds
+of file are still expanded into a 56-byte record per packet at `open`:
+one with movie fragments (every `moof` is parsed up front, which is
+what its accessors and seeking rest on), and one whose tables are
+irregular (chunk offsets that go backwards or overlap, sample-to-chunk
+runs out of order or short of the sample count, an unsorted sync
+table).
+
+Large files from a black-box muxer, this round (`examples/mp4time.rs`
+under `/usr/bin/time -l`, medians of three runs, files in the page
+cache, on a shared machine under heavy load — compare within a row):
+
+| File | | Before | After |
+|---|---|---|---|
+| 2 h Opus in 2.5 ms packets, 41 MiB (2.88 M samples, chunks of 95 580) | `open` | 39.8 ms | 5.3 ms |
+| | peak resident set | 246 MiB | 26 MiB |
+| | read every packet | 53 ms | 71 ms |
+| | `seek_to` | 7.5 µs | 0.4 µs |
+| 2 h 60 fps H.264 with B-frames + AAC, 48 MiB (769 501 samples), progressive | `open` | 20.7 ms | 7.8 ms |
+| | peak resident set | 66 MiB | 29 MiB |
+| | read every packet | 22.9 ms | 32.6 ms |
+| | `seek_to` | 0.34 µs | 4.4 µs |
+| the same, moov first | `open` / peak | 18.1 ms / 66 MiB | 5.7 ms / 29 MiB |
+| the same, fragmented at every key frame (7200 fragments) | `open`, from a file | 37–40 ms | 24.5 ms |
+| | `open`, from memory | 22 ms | 22 ms |
+| | peak resident set | 53 MiB | 53 MiB |
+| 1 h PCM s24 stereo 48 kHz `.mov`, 989 MiB (172.8 M table samples) | `open` / peak | 2.5 ms / 15 MiB | 1.5 ms / 8 MiB |
+| | `seek_to` | 0.45 µs | 2.1 µs |
+
+Reading every packet now includes walking the tables (the work `open`
+used to do), so it is slower by about what `open` gained on a file
+read to the end; open-then-read-all is 93 → 76 ms on the Opus file and
+level on the video one. A seek on a stream with a sync table places
+every track through half a dozen binary searches instead of indexing
+one array: microseconds either way. The fragmented file's gain is the
+top-level box walk, which went through the input one header, one body
+and one skip at a time — five system calls a fragment — and now reads
+a window sized by the last `moof`: one seek and one read a fragment.
+Its 22 ms in memory is the fragments themselves (12 ms parsing 14 400
+track runs into 769 501 records) and is unchanged.
 
 Large foreign files (`examples/mp4time.rs` under `/usr/bin/time -l`,
 medians of three runs on the same shared machine, files in the page
