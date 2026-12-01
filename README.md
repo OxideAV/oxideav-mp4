@@ -2161,7 +2161,7 @@ times each stage. Medians of 3–5 runs on a shared, loaded machine
 | Stage | Before | After |
 |---|---|---|
 | `open`, progressive, 2 M samples | 140 ms | 25–49 ms (9 ms since tables are read on demand) |
-| `seek_to`, progressive, per seek | 902 µs | 1.1 µs |
+| `seek_to`, progressive, per seek | 902 µs | 1.1 µs (3 µs since tables are read on demand) |
 | `seek_to`, fragmented, per seek | 155 µs | 0.17 µs |
 | open + read every packet, `std::fs::File`, progressive | 2996 ms | 111–141 ms |
 | open + read every packet, `std::fs::File`, fragmented | 466 ms | 45–66 ms |
@@ -2169,7 +2169,7 @@ times each stage. Medians of 3–5 runs on a shared, loaded machine
 | `moov` size, 2 M samples, default options | 15.36 MiB | 10.28 MiB |
 | `moov` size, `TrackRuns` + `compact_sample_sizes` | — | 5.82 MiB |
 | `write_trailer`, progressive | 14–16 ms | 14–16 ms (7 ms compact) |
-| `write_packet` | ≈ 30 M packets/s progressive, ≈ 11 M fragmented | unchanged |
+| `write_packet` | ≈ 30 M packets/s progressive, ≈ 11 M fragmented | 35 M progressive, 14 M fragmented (exact-timing clock with a 64-bit fast path; same run, same load: 29 M and 11 M before) |
 
 Stage breakdown of the 140 ms `open` before the pass: expanding the
 sample tables 97 ms, parsing `moov` 24 ms, sorting into file order
@@ -2250,9 +2250,10 @@ a window sized by the last `moof`: one seek and one read a fragment.
 Its 22 ms in memory is the fragments themselves (12 ms parsing 14 400
 track runs into 769 501 records) and is unchanged.
 
-Large foreign files (`examples/mp4time.rs` under `/usr/bin/time -l`,
-medians of three runs on the same shared machine, files in the page
-cache, written by a black-box muxer):
+The pass before that one, which stopped expanding constant-size
+tables of uncompressed audio and shrank the per-sample record (same
+method; "After" here is the "Before" of the table above, measured on a
+quieter machine):
 
 | File | Stage | Before | After |
 |---|---|---|---|
@@ -2269,9 +2270,7 @@ cache, written by a black-box muxer):
 
 The per-sample record went from 72 to 56 bytes (presentation times are
 derived from the media decode time, the composition offset and the
-edit's shift instead of being stored twice). The muxer's throughput is
-unchanged by this round (`benches/throughput.rs`: 38 M packets/s
-progressive, 15 M fragmented).
+edit's shift instead of being stored twice).
 
 Bounds on hostile input (audited by reading, and fuzzed): every box
 body is read with the declared size as a limit, never as an
