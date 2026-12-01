@@ -895,6 +895,11 @@ pub struct Mp4MuxerOptions {
     /// frame rate, else 90000. Timestamps that are not whole ticks of a
     /// chosen timescale are rounded to the nearest tick one by one, so
     /// the error never exceeds half a tick and does not accumulate.
+    ///
+    /// A muxer opened through the container registry has no
+    /// `Mp4MuxerOptions`: there the same choice is the stream option
+    /// `mp4.timescale` (`StreamInfo::params.options`), which an entry
+    /// here overrides.
     pub track_timescales: Vec<TrackTimescale>,
 }
 

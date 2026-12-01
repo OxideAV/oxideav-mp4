@@ -59,7 +59,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `Mp4MuxerOptions::track_timescales` / `with_track_timescale(stream_index, timescale)` / `TrackTimescale`: the media timescale of a track, overriding the muxer's rule.
+- `Mp4MuxerOptions::track_timescales` / `with_track_timescale(stream_index, timescale)` / `TrackTimescale`: the media timescale of a track, overriding the muxer's rule. The stream option `mp4.timescale` (`StreamInfo::params.options`) says the same to a muxer opened through the container registry.
 - `tests/blackbox_timing.rs`: the live timing matrix — 10 frame rates × 4 packet clocks × constant / variable frame durations × reordering × stated / missing durations × audio at 44.1 / 48 kHz × start delays × 1 frame to 2 hours × progressive / faststart / fragmented layouts — held, as exact rationals, to a black-box reader's per-packet report, to this crate's demuxer, and to both again after a black-box copy. `tests/timing_exact.rs` runs the same timelines through this crate's own demuxer and checks the header and edit-list fields, without tools.
 - Muxer: `mpeg4video`, `mpeg1video`, `mpeg2video` and `jpeg2000` as `mp4v` sample entries with an `esds` (ISO/IEC 14496-14 §5.6, object types of ISO/IEC 14496-1 Table 5).
 - `tests/blackbox_mux.rs`: 48 clips from a black-box muxer rewritten by every writer mode (460 files) and held to the black-box reader's report of the originals, its decode of them, its own copy and a player run.

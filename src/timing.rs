@@ -7,7 +7,9 @@
 //! In this order:
 //!
 //! 1. the caller's [`TrackTimescale`](crate::options::TrackTimescale)
-//!    for the stream, when there is one;
+//!    for the stream, when there is one; else the stream's own
+//!    `mp4.timescale` option (`StreamInfo::params.options`), which
+//!    reaches a muxer opened through the container registry;
 //! 2. an audio stream: its sample rate, so a tick is one audio frame;
 //! 3. the stream's own clock — the denominator of its reduced time
 //!    base (`1/24` → 24, `1001/30000` → 30000, `1/90000` → 90000) — so
@@ -46,6 +48,29 @@ const FINEST_CLOCK: i64 = 10_000_000;
 const DEFAULT_CLOCK: u32 = 90_000;
 /// A frame-rate-derived timescale is at least this fine.
 const FRAME_CLOCK_FLOOR: u64 = 10_000;
+
+/// The stream option that names a media timescale.
+pub(crate) const TIMESCALE_OPTION: &str = "mp4.timescale";
+
+/// The media timescale the caller chose for `stream`: `chosen` (from
+/// the muxer options), else the stream's own [`TIMESCALE_OPTION`]. A
+/// stream option that is not a positive 32-bit integer is an error.
+pub(crate) fn chosen_timescale(stream: &StreamInfo, chosen: Option<u32>) -> Result<Option<u32>> {
+    if chosen.is_some() {
+        return Ok(chosen);
+    }
+    match stream.params.options.get(TIMESCALE_OPTION) {
+        None => Ok(None),
+        Some(text) => match text.trim().parse::<u32>() {
+            Ok(scale) if scale > 0 => Ok(Some(scale)),
+            _ => Err(Error::invalid(format!(
+                "mp4 muxer: stream {} option {TIMESCALE_OPTION}={text:?} is not a positive \
+                 32-bit integer",
+                stream.index
+            ))),
+        },
+    }
+}
 
 pub(crate) fn gcd(a: u64, b: u64) -> u64 {
     let (mut a, mut b) = (a, b);

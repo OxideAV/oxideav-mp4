@@ -311,7 +311,8 @@ pub fn open_with_options(
         {
             entry = apply_protection(entry, s.params.media_type, prot)?;
         }
-        let mut track = TrackState::with_timescale(s.clone(), entry, options.timescale_for(i));
+        let chosen = crate::timing::chosen_timescale(s, options.timescale_for(i))?;
+        let mut track = TrackState::with_timescale(s.clone(), entry, chosen);
         track.aac_asc_synthesised =
             asc_synthesised && !options.track_protection.iter().any(|p| p.stream_index == i);
         // §8.3.2 / §8.4.2 header timestamps: movie-wide value unless a

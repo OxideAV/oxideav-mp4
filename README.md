@@ -1661,7 +1661,12 @@ time, decode time and duration it went in with.
 this order:
 
 1. the caller's choice:
-   `Mp4MuxerOptions::default().with_track_timescale(stream_index, 12288)`;
+   `Mp4MuxerOptions::default().with_track_timescale(stream_index, 12288)`,
+   or — for a muxer opened by name through the container registry,
+   which takes no options — the stream option `mp4.timescale`
+   (`stream.params.options.insert("mp4.timescale", "12288")`); the
+   muxer option wins, and a stream option that is not a positive
+   32-bit integer is refused at `open`;
 2. an audio stream: its sample rate, so a tick is one audio frame;
 3. the stream's own clock, the denominator of its reduced time base —
    `1/24` → 24, `1001/30000` → 30000, `1/1000` → 1000, `1/90000` →

@@ -361,7 +361,8 @@ pub fn open_fragmented_typed(
                 prot.tenc.clone(),
             )?);
         }
-        let mut base = TrackState::with_timescale(s.clone(), entry, options.timescale_for(i));
+        let chosen = crate::timing::chosen_timescale(s, options.timescale_for(i))?;
+        let mut base = TrackState::with_timescale(s.clone(), entry, chosen);
         // For fragmented mode every fragment is its own chunk, so the
         // chunking-target field is irrelevant — we only carry it to keep
         // TrackState happy.

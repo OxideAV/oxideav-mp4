@@ -548,6 +548,36 @@ fn a_coarser_timescale_rounds_without_drift() {
             assert_eq!(p.1, nearest, "{layout:?}: decode time of frame {k}");
         }
     }
+    // The same choice as a stream option, the way a muxer opened by
+    // name through the registry is told; the muxer option wins.
+    let mut registry = tl.streams.clone();
+    registry[0].params.options.insert("mp4.timescale", "1000");
+    for (options, want) in [
+        (Mp4MuxerOptions::default(), 1000),
+        (Mp4MuxerOptions::default().with_track_timescale(0, 600), 600),
+    ] {
+        let named = Timeline {
+            streams: registry.clone(),
+            packets: tl.packets.clone(),
+            stamps: Vec::new(),
+        };
+        let got = demux(mux(&named, options));
+        assert_eq!(got.streams[0].time_base, TimeBase::new(1, want));
+    }
+    for bad in ["0", "-5", "fast", "4294967296"] {
+        let mut streams = tl.streams.clone();
+        streams[0].params.options.insert("mp4.timescale", bad);
+        for options in [
+            Mp4MuxerOptions::default(),
+            Layout::FragmentedSeconds.options(),
+        ] {
+            let ws: Box<dyn WriteSeek> = Box::new(Sink::default());
+            assert!(
+                oxideav_mp4::muxer::open_with_options(ws, &streams, options).is_err(),
+                "{bad}"
+            );
+        }
+    }
     // An invalid choice is refused at open.
     let sink = Sink::default();
     for options in [
