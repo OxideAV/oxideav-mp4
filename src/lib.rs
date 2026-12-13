@@ -48,7 +48,12 @@ use oxideav_core::ContainerRegistry;
 pub fn register_containers(reg: &mut ContainerRegistry) {
     reg.register_demuxer("mp4", demux::open);
     reg.register_muxer("mp4", muxer::open);
-    reg.register_muxer("mov", muxer::open_mov);
+    // Keep the native QuickTime writer when installed. In particular,
+    // PCM in MOV uses QuickTime descriptions such as sowt and lpcm,
+    // whereas the ISO writer would emit ipcm.
+    if !reg.muxer_names().any(|n| n == "mov") {
+        reg.register_muxer("mov", muxer::open_mov);
+    }
     // `.mov` maps to the "mov" container name, which this crate also
     // muxes. QuickTime movies share the ISO-BMFF box structure the MP4
     // demuxer walks, so install it as the "mov" demuxer too — but only
@@ -129,6 +134,20 @@ mod tests {
         // `.mov` resolves to a container that can be demuxed as well as muxed.
         assert!(ctx.containers.demuxer_names().any(|n| n == "mov"));
         assert!(ctx.containers.muxer_names().any(|n| n == "mov"));
+    }
+
+    #[test]
+    fn mov_alias_does_not_displace_a_registered_quicktime_muxer() {
+        let mut reg = ContainerRegistry::new();
+        reg.register_muxer("mov", |_, _| {
+            Err(oxideav_core::Error::unsupported("sentinel"))
+        });
+        register_containers(&mut reg);
+        let err = reg
+            .open_muxer("mov", Box::new(std::io::Cursor::new(Vec::new())), &[])
+            .err()
+            .expect("sentinel muxer error");
+        assert!(err.to_string().contains("sentinel"), "{err}");
     }
 
     #[test]
