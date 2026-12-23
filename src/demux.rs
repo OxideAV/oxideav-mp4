@@ -8,17 +8,20 @@
 //!
 //! `next_packet` then serves them in order by seeking into the mdat.
 
+mod geometry;
 mod video_config;
 
 use std::collections::HashSet;
 use std::io::{Seek, SeekFrom};
 
+use oxideav_core::geometry::FieldOrder;
 use oxideav_core::{AttachedPicture, Chapter, Demuxer, PictureType, ReadSeek, Timestamp};
 use oxideav_core::{
     CodecId, CodecParameters, CodecResolver, CodecTag, Error, MediaType, Packet, ProbeContext,
     Rational, Result, SampleFormat, StreamInfo, TimeBase,
 };
 
+use self::geometry::{color_signal, video_geometry};
 use crate::boxes::*;
 use crate::cenc::{
     PIFF_PSSH_USERTYPE, PIFF_SENC_USERTYPE, PIFF_TENC_USERTYPE, PiffSencBox, PiffTencBox, PsshBox,
@@ -313,7 +316,16 @@ fn open_with(
     let mut streams: Vec<StreamInfo> = Vec::with_capacity(parsed.tracks.len());
     let mut samples: Vec<SampleRef> = Vec::new();
     for (i, t) in parsed.tracks.iter().enumerate() {
-        streams.push(build_stream_info(i as u32, t, codecs));
+        let mut stream = build_stream_info(i as u32, t, codecs);
+        if t.media_type == MediaType::Video {
+            stream.params.geometry = video_geometry(
+                t,
+                &parsed.movie_matrix,
+                stream.params.width,
+                stream.params.height,
+            );
+        }
+        streams.push(stream);
     }
     // A movie without fragments whose tables are regular is read from
     // the tables as packets are asked for (see `demux_lazy.rs`); any
@@ -2116,6 +2128,9 @@ struct Track {
     /// §12.1.4 — `clap` (CleanApertureBox) in the active
     /// `VisualSampleEntry`. `None` when absent. First one wins.
     clap: Option<ClapRecord>,
+    /// QuickTime `fiel` (Field Handling) extension of the sample entry:
+    /// progressive, or the order of the two fields.
+    field_order: FieldOrder,
     /// §12.1.5 — `colr` (ColourInformationBox) in the active
     /// `VisualSampleEntry`. `None` when absent. The spec permits several
     /// `colr` boxes (most-accurate first); the first encountered wins.
@@ -6017,6 +6032,7 @@ fn parse_trak(body: &[u8], file_size: u64) -> Result<Option<Track>> {
         btrt: None,
         pasp: None,
         clap: None,
+        field_order: FieldOrder::Unspecified,
         colr: None,
         hmhd: None,
         gmin: None,
@@ -9263,6 +9279,13 @@ fn parse_video_sample_entry(entry: &[u8], t: &mut Track) -> Result<()> {
             b"clap" if t.clap.is_none() => {
                 if let Some(rec) = parse_clap(body) {
                     t.clap = Some(rec);
+                }
+            }
+            // QuickTime Field Handling extension: the field count and
+            // the ordering code, one byte each.
+            b"fiel" if t.field_order.is_unspecified() => {
+                if let Some(&[count, ordering]) = body.first_chunk::<2>() {
+                    t.field_order = FieldOrder::from_field_atom(count, ordering);
                 }
             }
             // ColourInformationBox (§12.1.5) — a plain Box; the spec
@@ -14136,7 +14159,12 @@ fn build_stream_info(index: u32, t: &Track, codecs: &dyn CodecResolver) -> Strea
     // (`rICC` / `prof`) only `colr_type` + `colr_icc_len` (profile byte
     // length) are emitted (the raw profile is reachable via the typed
     // record). An unknown colour type emits `colr_type=<fourcc>`.
+    // The code points also fill the typed `params.color_signal`, which is
+    // what converters and renderers read.
     if let Some(c) = &t.colr {
+        if let Some(signal) = color_signal(c) {
+            params.color_signal = signal;
+        }
         match c {
             ColrRecord::Nclx {
                 colour_primaries,
@@ -16897,6 +16925,7 @@ mod tests {
             btrt: None,
             pasp: None,
             clap: None,
+            field_order: oxideav_core::geometry::FieldOrder::Unspecified,
             colr: None,
             hmhd: None,
             gmin: None,

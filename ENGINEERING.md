@@ -1377,7 +1377,10 @@ Sample-entry FourCCs resolve to these codec ids:
   `demux::build_pasp_box` / `build_clap_box` / `build_colr_box` emit
   each box byte-exact (the inverse of the parsers). A renderer reads the
   display aspect / crop rectangle and an HDR pipeline reads the colour
-  signalling straight from the container. Absent the box, no keys are
+  signalling straight from the container: the same facts, with the
+  track and movie header matrices (§6.2.2, §8.3.2) and a QuickTime
+  `fiel`, are the typed `params.geometry` and `params.color_signal`
+  every container fills. Absent the box, no keys are
   emitted.
 
 ### Muxer

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `CodecParameters::geometry` and `color_signal` filled from the track and movie matrices, `pasp`, `clap`, `fiel` and `colr`
+
 ## [0.0.12](https://github.com/OxideAV/oxideav-mp4/compare/v0.0.11...v0.0.12) - 2026-12-13
 
 ### Other
