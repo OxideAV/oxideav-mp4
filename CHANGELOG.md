@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `CodecParameters::geometry` and `color_signal` filled from the track and movie matrices, `pasp`, `clap`, `fiel` and `colr`
 - `CodecParameters::gapless` filled from the edit list or `iTunSMPB`
 - a file cut short plays to the cut and reports `UnexpectedEof` instead of failing to open or ending like a whole one
+- `vvcC` configuration record of `vvc1` / `vvi1` tracks delivered as extradata
 
 ## [0.0.12](https://github.com/OxideAV/oxideav-mp4/compare/v0.0.11...v0.0.12) - 2026-12-13
 

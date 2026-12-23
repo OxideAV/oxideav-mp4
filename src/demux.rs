@@ -9303,6 +9303,10 @@ fn parse_video_sample_entry(entry: &[u8], t: &mut Track) -> Result<()> {
             b"avcC" => t.extradata = body.to_vec(),
             // HEVCDecoderConfigurationRecord (ISO/IEC 14496-15 §8.3.3).
             b"hvcC" => t.extradata = body.to_vec(),
+            // VvcDecoderConfigurationRecord (ISO/IEC 14496-15 §11.2.4).
+            // Unlike avcC and hvcC the box is a FullBox: the record
+            // follows its version and flags.
+            b"vvcC" if body.len() > 4 => t.extradata = body[4..].to_vec(),
             // AV1CodecConfigurationRecord — av1C box per the AV1 ISOBMFF spec.
             b"av1C" => t.extradata = body.to_vec(),
             // VPCodecConfigurationRecord — vpcC box for VP8 / VP9.
@@ -20804,6 +20808,23 @@ mod tests {
         assert_eq!(a.ambient_illuminance, 100_000);
         assert_eq!(a.ambient_light_x, 15_635);
         assert_eq!(a.ambient_light_y, 16_450);
+    }
+
+    /// `vvcC` is a FullBox (ISO/IEC 14496-15 §11.2.4): the extradata is
+    /// the decoder's record, whose first byte has the five reserved
+    /// bits set, without the version and flags before it.
+    #[test]
+    fn parse_video_sample_entry_keeps_the_vvc_record() {
+        let record = [0xFFu8, 0x00, 0x65, 0x1F];
+        let body = [&[0u8; 4][..], &record].concat();
+        for (body, want) in [(&body[..], &record[..]), (&body[..4], &[])] {
+            let vvcc = wrap_box_full_size(b"vvcC", body);
+            let mut t = fresh_track();
+            t.media_type = oxideav_core::MediaType::Video;
+            super::parse_video_sample_entry(&video_sample_entry_body(64, 64, &vvcc), &mut t)
+                .unwrap();
+            assert_eq!(t.extradata, want);
+        }
     }
 
     /// First `amve` wins when two sample-entry child boxes carry one.
