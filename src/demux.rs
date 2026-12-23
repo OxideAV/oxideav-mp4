@@ -4613,6 +4613,14 @@ pub fn parse_iloc_box(body: &[u8]) -> Option<IlocBox> {
         let data_reference_index = read_sized_be(body, &mut pos, 2)? as u16;
         let base_offset = read_sized_be(body, &mut pos, base_offset_size as usize)?;
         let extent_count = read_sized_be(body, &mut pos, 2)?;
+        // With every extent field zero bits wide an extent takes no
+        // bytes: all of them name the whole of the source (§8.11.3.3),
+        // and only one can mean anything. Without a limit an item of
+        // a few bytes could ask for 65535 of them.
+        let indexed = (version == 1 || version == 2) && index_size > 0;
+        if extent_count > 1 && offset_size == 0 && length_size == 0 && !indexed {
+            return None;
+        }
         let mut extents = Vec::new();
         for _ in 0..extent_count {
             let extent_index = if (version == 1 || version == 2) && index_size > 0 {
@@ -25529,6 +25537,23 @@ mod tests {
         let iloc = super::parse_iloc_box(&b).expect("iloc v2 parses");
         assert_eq!(iloc.items[0].item_id, 0x0001_0000);
         assert_eq!(iloc.items[0].extents[0].extent_offset, 0x55);
+    }
+
+    /// Extents whose offset, length and index are all zero bits wide
+    /// take no bytes, so their count is backed by nothing: a list of
+    /// them is refused, a single one (the whole source) is kept.
+    #[test]
+    fn parse_iloc_refuses_extents_that_take_no_bytes() {
+        let iloc = |extent_count: u16| {
+            let mut b = vec![1, 0, 0, 0, 0x00, 0x00]; // v1, every width 0
+            b.extend_from_slice(&1u16.to_be_bytes()); // item_count
+            b.extend_from_slice(&[0, 1, 0, 0, 0, 0]); // id, method, dref
+            b.extend_from_slice(&extent_count.to_be_bytes());
+            super::parse_iloc_box(&b)
+        };
+        assert_eq!(iloc(1).unwrap().items[0].extents.len(), 1);
+        assert!(iloc(2).is_none());
+        assert!(iloc(u16::MAX).is_none());
     }
 
     #[test]
