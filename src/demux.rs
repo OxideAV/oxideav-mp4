@@ -17,8 +17,8 @@ use std::io::{Seek, SeekFrom};
 use oxideav_core::geometry::FieldOrder;
 use oxideav_core::{AttachedPicture, Chapter, Demuxer, PictureType, ReadSeek, Timestamp};
 use oxideav_core::{
-    CodecId, CodecParameters, CodecResolver, CodecTag, Error, MediaType, Packet, ProbeContext,
-    Rational, Result, SampleFormat, StreamInfo, TimeBase,
+    CodecId, CodecParameters, CodecResolver, CodecTag, Error, GaplessInfo, MediaType, Packet,
+    ProbeContext, Rational, Result, SampleFormat, StreamInfo, TimeBase,
 };
 
 use self::geometry::{color_signal, video_geometry};
@@ -1061,6 +1061,11 @@ fn open_with(
     // Flat mirror of the typed accessors, the way the `elst_*` keys
     // mirror `edit_list`.
     for ((s, g), roll) in streams.iter_mut().zip(&gapless).zip(&roll_distances) {
+        // The typed record players and muxers read, whatever the
+        // container.
+        if let Some(g) = g {
+            s.params.gapless = g.info();
+        }
         let o = &mut s.params.options;
         if let Some(g) = g {
             o.insert("gapless_priming".to_string(), g.priming.to_string());
@@ -7053,7 +7058,8 @@ fn elst_leading_media_time(elst: &[ElstEntry]) -> i64 {
 /// its decoded length (the sum of its sample durations) minus priming
 /// and valid.
 ///
-/// Mirrored on the stream's `params.options` as `gapless_priming` /
+/// Reported on the stream as `params.gapless` ([`GaplessTiming::info`]),
+/// and mirrored on `params.options` as `gapless_priming` /
 /// `gapless_valid` / `gapless_remainder` / `gapless_source`, plus
 /// `gapless_conflict = 1` when the carriages contradict each other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7091,6 +7097,16 @@ impl GaplessTiming {
     pub fn with_conflict(mut self, conflict: bool) -> Self {
         self.conflict = conflict;
         self
+    }
+
+    /// The same counts as the core trim record
+    /// (`CodecParameters::gapless`). A trim too long for its 32-bit
+    /// field is left unspecified rather than cut short.
+    pub fn info(&self) -> GaplessInfo {
+        let mut info = GaplessInfo::new().with_valid_samples(self.valid);
+        info.priming = u32::try_from(self.priming).ok();
+        info.padding = u32::try_from(self.remainder).ok();
+        info
     }
 
     /// `priming + valid + remainder`: the decoded length of the track.

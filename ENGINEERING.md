@@ -1740,8 +1740,8 @@ the core rate in its `mp4a` entry keeps its counts in core-rate
 frames; they are scaled by the SBR factor to match the reported
 output rate. The track's decoded length is the sum of its sample
 durations, a shortened final duration of an otherwise constant-frame
-compressed track counting as a whole frame. The values are mirrored on the
-stream's options as `gapless_priming` / `gapless_valid` /
+compressed track counting as a whole frame. The values are the stream's
+`params.gapless` record, and are mirrored on its options as `gapless_priming` / `gapless_valid` /
 `gapless_remainder` / `gapless_source` (plus `gapless_conflict = 1`),
 and the roll group's `roll_distance` is available as
 `Mp4Demuxer::audio_roll_distance(stream)` / the `audio_roll_distance`
