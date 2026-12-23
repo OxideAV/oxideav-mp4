@@ -120,7 +120,58 @@ fn open_with(
     // is shadowed until the walk is over.
     let mut scan = TopLevelScan::new(&mut *input);
     let walk = &mut scan;
-    while let Some(hdr) = read_box_header(&mut *walk)? {
+    let file_len = walk.seek(SeekFrom::End(0))?;
+    walk.seek(SeekFrom::Start(0))?;
+    // Where a file that stops before its end was reached lost it: the
+    // offset of the box it ends inside of.
+    let mut cut_at: Option<u64> = None;
+    loop {
+        let box_start = walk.stream_position()?;
+        let hdr = match read_box_header(&mut *walk) {
+            Ok(Some(h)) => h,
+            Ok(None) => break,
+            // The movie is known and what is left cannot hold a box
+            // header: play what precedes it.
+            Err(_) if moov.is_some() && file_len.saturating_sub(box_start) < 16 => {
+                walk.seek(SeekFrom::Start(box_start))?;
+                let mut rest = Vec::new();
+                std::io::Read::read_to_end(&mut *walk, &mut rest)?;
+                // (Zero bytes are padding, not a box — four at least,
+                // since fewer may be the start of a box's size.)
+                if rest.len() < 4 || rest.iter().any(|&b| b != 0) {
+                    cut_at = Some(box_start);
+                }
+                break;
+            }
+            Err(e) => return Err(e),
+        };
+        // (`read_box_header` rejects a size whose end leaves a u64.)
+        if hdr
+            .total_size
+            .is_some_and(|size| box_start + size > file_len)
+        {
+            let movie_known = moov.is_some();
+            match hdr.fourcc {
+                // Media after the movie header: every sample whose
+                // bytes are there plays, the first one that is not
+                // reports it (`next_packet`).
+                MDAT if movie_known => {}
+                // Free space holds nothing to lose.
+                _ if matches!(&hdr.fourcc, b"free" | b"skip" | b"wide") => {}
+                MOOV | MDAT => {
+                    return Err(ends_early(format!(
+                        "MP4: the file ends inside its '{}' box (offset {box_start}), before the \
+                         movie header is complete",
+                        String::from_utf8_lossy(&hdr.fourcc),
+                    )));
+                }
+                _ if movie_known => {
+                    cut_at = Some(box_start);
+                    break;
+                }
+                _ => {}
+            }
+        }
         match hdr.fourcc {
             FTYP => {
                 saw_ftyp = true;
@@ -1087,6 +1138,7 @@ fn open_with(
         streams,
         samples,
         cursor: 0,
+        cut_at,
         on_demand: None,
         sync_indexes: Vec::new(),
         read_block: Vec::new(),
@@ -1163,6 +1215,16 @@ fn open_with(
         }
     }
     Ok(demuxer)
+}
+
+/// The error for a file that stops before the bytes its boxes promise:
+/// what a read past the end of the input gives, with a message, so a
+/// caller can tell a cut file from a malformed one.
+fn ends_early(message: String) -> Error {
+    Error::Io(std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        message,
+    ))
 }
 
 /// One ISO/IEC 23009-1 §5.10.3.3 `emsg` DASH Event Message Box
@@ -14847,6 +14909,9 @@ pub struct Mp4Demuxer {
     /// expanded at open. Empty when `on_demand` holds the tables.
     samples: Vec<SampleRef>,
     cursor: usize,
+    /// The offset of the box after the movie header that the file ends
+    /// inside of, until `next_packet` has reported it.
+    cut_at: Option<u64>,
     /// The sample tables, read as packets are asked for.
     on_demand: Option<Box<lazy::LazyTables>>,
     /// Per-stream sync-sample index, built on the stream's first seek.
@@ -15692,14 +15757,31 @@ impl Demuxer for Mp4Demuxer {
         &self.streams
     }
 
+    /// The next sample in file order, or [`Error::Eof`] after the last.
+    ///
+    /// A file that stops short — a partial download, a recording cut
+    /// off — is told apart from that clean end: every packet whose
+    /// bytes are present comes first, then an [`Error::Io`] of kind
+    /// [`UnexpectedEof`](std::io::ErrorKind::UnexpectedEof), once per
+    /// sample the tables describe but the file does not hold, or once
+    /// when the file ends inside a later movie fragment.
     fn next_packet(&mut self) -> Result<Packet> {
-        let s = match self.on_demand.as_mut() {
-            Some(tables) => tables.next()?.ok_or(Error::Eof)?,
+        let next = match self.on_demand.as_mut() {
+            Some(tables) => tables.next()?,
             None => {
-                let s = *self.samples.get(self.cursor).ok_or(Error::Eof)?;
-                self.cursor += 1;
+                let s = self.samples.get(self.cursor).copied();
+                self.cursor += usize::from(s.is_some());
                 s
             }
+        };
+        let Some(s) = next else {
+            return Err(match self.cut_at.take() {
+                Some(at) => ends_early(format!(
+                    "MP4: the file ends inside the box at offset {at}; the media after it is \
+                     missing"
+                )),
+                None => Error::Eof,
+            });
         };
         self.last_sdi = Some(s.sdi);
         // A forged sample size (stsz / trun) cannot exceed what the
@@ -15712,7 +15794,7 @@ impl Demuxer for Mp4Demuxer {
         match s.offset.checked_add(s.size as u64) {
             Some(end) if end <= self.input_len => {}
             _ => {
-                return Err(Error::invalid(format!(
+                return Err(ends_early(format!(
                     "MP4: sample at offset {} with size {} exceeds input length {}",
                     s.offset, s.size, self.input_len
                 )));
