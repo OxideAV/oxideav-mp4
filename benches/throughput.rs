@@ -150,6 +150,7 @@ fn moov_size(bytes: &[u8]) -> usize {
 fn report(label: &str, streams: &[StreamInfo], pkts: &[Packet], options: Mp4MuxerOptions) {
     let runs = env("MP4_BENCH_RUNS", 5);
     let n = pkts.len() as f64;
+    let fragmented = options.fragmented.is_some();
     let mut mux_p = Vec::new();
     let mut mux_t = Vec::new();
     let mut bytes = Vec::new();
@@ -256,6 +257,36 @@ fn report(label: &str, streams: &[StreamInfo], pkts: &[Packet], options: Mp4Muxe
     println!(
         "  demux seek_to      {:>9.2} us per seek ({seeks} random video seeks)",
         seek_t.as_secs_f64() * 1e6 / seeks as f64
+    );
+
+    // The forward-only reader, for a file it can read (movie
+    // fragments): the same bytes pushed 64 KiB at a time, packets read
+    // out as they become whole. One figure: there is no separate open.
+    if !fragmented {
+        return;
+    }
+    let mut stream_t = Vec::new();
+    let mut most_held = 0usize;
+    for _ in 0..runs {
+        let t0 = Instant::now();
+        let mut d = oxideav_mp4::FragmentDemuxer::new();
+        let mut count = 0usize;
+        for part in shared.chunks(64 * 1024) {
+            d.push(part).unwrap();
+            most_held = most_held.max(d.buffered_bytes());
+            while d.poll_packet().unwrap().is_some() {
+                count += 1;
+            }
+        }
+        assert_eq!(count, pkts.len());
+        stream_t.push(t0.elapsed());
+    }
+    let stream_t = median(stream_t);
+    println!(
+        "  forward-only read  {:>9.1} ms  ({:.2} M packets/s, at most {:.0} KiB held)",
+        stream_t.as_secs_f64() * 1e3,
+        n / stream_t.as_secs_f64() / 1e6,
+        most_held as f64 / 1024.0
     );
 }
 

@@ -5,7 +5,13 @@
 //!
 //! ```text
 //! cargo run --release --example mp4time -- file.mp4
+//! cargo run --release --example mp4time -- file.mp4 memory
+//! cargo run --release --example mp4time -- fragmented.mp4 stream
 //! ```
+//!
+//! `stream` reads a file of movie fragments forwards only, through
+//! `FragmentDemuxer` and a plain `Read` (no open step to time apart,
+//! no seeks).
 
 use std::time::Instant;
 
@@ -19,6 +25,39 @@ fn main() {
     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     let mib = size as f64 / (1024.0 * 1024.0);
     let ctx = RuntimeContext::new();
+    if std::env::args().nth(2).as_deref() == Some("stream") {
+        use oxideav_core::Demuxer;
+        let t = Instant::now();
+        let file = std::fs::File::open(&path).expect("open file");
+        let mut d = oxideav_mp4::FragmentDemuxer::from_reader(Box::new(file), &ctx.codecs)
+            .expect("read up to the moov");
+        let (mut packets, mut bytes, mut held) = (0u64, 0u64, 0usize);
+        loop {
+            match d.next_packet() {
+                Ok(p) => {
+                    packets += 1;
+                    bytes += p.data.len() as u64;
+                    held = held.max(d.buffered_bytes());
+                }
+                Err(e) if e.is_eof() => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        let read_s = t.elapsed().as_secs_f64();
+        println!(
+            "{mib:.1} MiB, {} streams, {packets} packets, {:.1} MiB payload",
+            d.streams().len(),
+            bytes as f64 / (1024.0 * 1024.0)
+        );
+        println!(
+            "forward-only   {:10.2} ms  ({:.0} MiB/s, {:.2} M packets/s, at most {:.0} KiB held)",
+            read_s * 1e3,
+            mib / read_s,
+            packets as f64 / read_s / 1e6,
+            held as f64 / 1024.0
+        );
+        return;
+    }
     // `mp4time <file> memory` reads the file into memory first, which
     // takes the system calls out of the picture.
     let input: Box<dyn oxideav_core::ReadSeek> =
