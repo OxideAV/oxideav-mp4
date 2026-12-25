@@ -14896,6 +14896,13 @@ fn build_stream_info(index: u32, t: &Track, codecs: &dyn CodecResolver) -> Strea
 #[path = "demux_lazy.rs"]
 mod lazy;
 
+#[path = "demux_stream.rs"]
+mod stream;
+pub use stream::{
+    DEFAULT_MAX_BUFFERED_BYTES, DEFAULT_MAX_FRAGMENT_SAMPLES, DEFAULT_MAX_STREAM_BOX_SIZE,
+    FragmentDemuxer, FragmentEvent, FragmentInfo, FragmentTrackInfo, open_streaming,
+};
+
 // --- Demuxer state --------------------------------------------------------
 
 /// The concrete MP4 / ISOBMFF demuxer behind [`open`].

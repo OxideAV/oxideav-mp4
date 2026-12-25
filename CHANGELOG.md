@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `FragmentDemuxer`: movie fragments read as they arrive — an init
+  segment, then media segments, or a fragmented file from its first
+  byte — forwards only, with no seek and no known end
+  ([#23](https://github.com/OxideAV/oxideav-mp4/issues/23)).
+  `from_init` + `push_segment` / `push_segment_at`, `new` + `push`
+  (bytes cut anywhere), or `from_reader` over a plain `Read`;
+  `poll_event` / `poll_packet` return `None` when what was pushed is
+  used up and `Error::Eof` only after `end()`. Handles `tfhd` bases
+  (explicit, `default-base-is-moof`, inherited), `tfdt`, several
+  `traf` / `trun` a `moof`, `trun` data offsets and sample flags,
+  composition offsets (v0 / v1), the `moov`'s edit list and `trex`
+  defaults, samples listed by the `moov` itself, and single-track
+  segments with an init segment each. `discontinuity()`, `flush()` and
+  `set_init()` cover seeks and rendition switches; a change of streams
+  is reported in order (`FragmentEvent::StreamParams`,
+  `stream_params_generation()`), as are each `moof`'s times before its
+  packets (`FragmentEvent::Fragment`, `segment_info`), `sidx`, `emsg`
+  and `prft`. Bytes and samples are released as they are read; box
+  sizes, sample counts and offsets the input does not back are refused
+  (`set_max_box_size`, `set_max_fragment_samples`,
+  `set_max_buffered_bytes`). The current fragment's `senc` / `saiz` /
+  `saio` / sample-group / `pssh` records are exposed for a caller that
+  decrypts.
+- Registry: `"dash"` and `"cmaf"` (`.m4s`) are now demuxers too
+  (`demux::open_streaming`): the forward-only reader behind the
+  `Demuxer` trait. `next_packet` returns `Error::NeedMore` when the
+  input would block and `Error::Eof` at its end. `"mp4"` is unchanged.
+- `tests/streaming.rs`: fragmented files and DASH init + media segment
+  sets written by ffmpeg (H.264, HEVC, AAC, Opus) read whole, in
+  chunks of 1 to 1000 bytes, through a reader that cannot seek and
+  through the registry, against the seekable demuxer and against
+  `ffprobe -show_packets`; every truncation length; damaged inputs
+  read the same however they are cut.
+- Fuzz target `stream` for the forward-only reader, and a
+  `forward-only read` row in `benches/throughput.rs`.
+
 ### Fixed
 
 - `CodecParameters::geometry` and `color_signal` filled from the track and movie matrices, `pasp`, `clap`, `fiel` and `colr`

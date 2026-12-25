@@ -2196,9 +2196,80 @@ file) are accepted at the top level; the one recursive walker
 (`wave` atoms) is depth-limited; run-length tables are walked by
 cursors bounded by the sample count, whatever counts they claim.
 
+### Movie fragments as they arrive
+
+`FragmentDemuxer` (`src/demux_stream.rs`) is a second reader for the
+fragment half of the format, for input that comes in over time: an
+init segment and media segments, or a fragmented file from its first
+byte. `open` keeps its shape — the whole file, every `moof` parsed up
+front, seeking — and shares the box parsers with it (`parse_moov`,
+`parse_moof`, the edit-list timeline, stream construction), so a
+fragment's samples get the same timestamps and flags either way.
+
+How it reads:
+
+- Bytes pushed (or pulled from a `Read`, 64 KiB at a time) go into one
+  window with a position in the byte stream. The top-level walk reads
+  a box header at its position; `moov`, `moof`, `sidx`, `emsg`, `prft`,
+  `ftyp` and `styp` wait until they are whole (under
+  `set_max_box_size`, 64 MiB by default), everything else — `mdat`
+  above all — is stepped over by its header alone.
+- The walk is lazy: a `moof` is parsed when the samples of the one
+  before it are out, so one fragment's sample list is held however
+  much was pushed ahead. A parsed fragment's samples are queued in
+  file order with their positions in the byte stream; each is handed
+  out when the window covers it, and the window is released up to the
+  next sample (or the next box, when none is queued).
+- Sample positions: a `traf` based on its `moof` (or on the end of the
+  previous `traf`) needs nothing else. An absolute `base_data_offset`
+  is an offset in the resource; the demuxer keeps the difference
+  between resource offsets and stream positions per segment
+  (`push_segment_at`, or 0 for an input read from its first byte) and
+  refuses the fragment when it has none.
+- A segment boundary (`push_segment`, `discontinuity`, `set_init`) is
+  a mark in the byte stream, put in force when the walk gets there:
+  packets pushed before it come out under the streams and the timing
+  they were pushed with. A box or a sample that reaches past a mark
+  was cut short by its segment and is dropped; the walk resumes at the
+  mark.
+- A `moov` in the stream replaces the streams when the walk reaches it
+  (an identical one is ignored). Its sample entries are named by the
+  resolver of the constructor or `set_init` call; one that arrives
+  later through `push` or the reader is named from what that resolver
+  answered before, then from the crate's own table.
+- A `moov` with samples of its own (a fragmented file written without
+  an empty `moov`) has them expanded and queued like a fragment's, up
+  to `set_max_fragment_samples`; when their data precedes the `moov`
+  the file needs the seekable demuxer and the reader says so once.
+
+Bounds: no size or count from the input is allocated for. A box read
+whole is capped; a run that leaves every field to the defaults lists
+samples at no cost in bytes, so runs are capped by count
+(`set_max_fragment_samples`, 2^20) where `open` charges them to the
+file's length; a sample that could only be reached by holding more
+than `set_max_buffered_bytes` is dropped with an error instead of
+waited for; after `end()` whatever is incomplete is dropped and the
+reader returns `Eof`.
+
+Checked by `tests/streaming.rs` against the seekable demuxer and
+`ffprobe -show_packets` on ffmpeg-written files (H.264 with B-frames,
+HEVC, AAC, Opus; `default-base-is-moof`, absolute bases, inherited
+bases, signed composition offsets, edit lists, samples in the `moov`,
+`sidx`; DASH init + media segments per rendition), pushed whole and in
+chunks of 1, 2, 7, 61 and 1000 bytes, through a reader that cannot
+seek, and through the registry; cut at every length; and with 1500
+damaged variants that must read the same whole as cut up.
+
+Measured (same machine and load as the rows above; medians):
+
+| | seekable `open` + read all | forward-only |
+|---|---|---|
+| bench file, 300 000 packets in 4000 fragments, in memory | 10.4 ms + 5.2 ms | 14.3 ms, at most 64 KiB held |
+| 10 min 720p H.264 + AAC from ffmpeg, 225 MiB, 600 fragments, from a file | 2.4 ms + 30 ms, 8.0 MiB peak resident set | 28.6 ms, 3.1 MiB peak |
+
 ## Fuzzing
 
-Six `cargo-fuzz` targets exercise the BMFF surface, sharing an
+Seven `cargo-fuzz` targets exercise the BMFF surface, sharing an
 `oxideav_mp4_fuzz` library (a `Recipe` byte-reader, a
 valid-by-construction `MuxPlan`, and a full-accessor demux battery):
 
@@ -2210,6 +2281,7 @@ cargo +nightly fuzz run mux_roundtrip    # mux → demux byte-exact identity
 cargo +nightly fuzz run structured_mutate # corrupt writer-shaped fixtures
 cargo +nightly fuzz run meta_graph       # HEIF item graphs
 cargo +nightly fuzz run cenc_roundtrip   # encrypt∘decrypt identity
+cargo +nightly fuzz run stream           # movie fragments as they arrive
 ```
 
 - **`demux`** — arbitrary bytes through `open_typed`, then the whole
@@ -2241,6 +2313,15 @@ cargo +nightly fuzz run cenc_roundtrip   # encrypt∘decrypt identity
 - **`cenc_roundtrip`** — encrypt∘decrypt identity under
   arbitrary-but-valid §10 scheme × `tenc` × subsample-partition
   metadata, plus hostile `plan_sample_cipher` / `senc` / `seig` walks.
+- **`stream`** — the forward-only reader (`FragmentDemuxer`). Hostile
+  bytes are pushed whole, pushed in chunks of an input-chosen size,
+  read through a `Read`, and cut into an init segment and media
+  segments with a discontinuity, a re-init and a flush in between; the
+  chunked read must report what the whole one does, event for event
+  and error for error, and an ended reader may not ask for more. The
+  same input read as a muxing recipe gives a file our muxer wrote; a
+  fragmented one must come out of the forward-only reader as it comes
+  out of the seekable demuxer.
 
 Each target asserts nothing panics, aborts, or OOMs (round-trip
 targets additionally assert their identity contract). Seed corpus +

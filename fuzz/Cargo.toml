@@ -50,14 +50,15 @@ cargo-fuzz = true
 #
 # There is no external cross-decode oracle worth pulling in (the
 # clean-room wall bars every third-party ISO BMFF implementation as
-# a reference anyway), so the oracle is **ourselves**: six targets
+# a reference anyway), so the oracle is **ourselves**: seven targets
 # split the surface between "arbitrary hostile bytes must open or
 # error, never panic" (demux, box_parsers) and "valid-by-construction
 # recipes must round-trip byte-exactly through our own muxer +
 # demuxer / builder + parser / encrypt + decrypt pairs"
 # (mux_roundtrip, meta_graph, cenc_roundtrip), with structured_mutate
 # corrupting writer-shaped fixtures so the fuzzer starts deep inside
-# the box tree instead of fishing for a parseable moov.
+# the box tree instead of fishing for a parseable moov, and stream
+# doing both for the forward-only reader of movie fragments.
 [dependencies]
 libfuzzer-sys = "0.4"
 oxideav-core = "0.1"
@@ -133,5 +134,16 @@ doc = false
 [[bin]]
 name = "cenc_roundtrip"
 path = "fuzz_targets/cenc_roundtrip.rs"
+test = false
+doc = false
+
+# Target 7: the forward-only reader of movie fragments — hostile bytes
+# pushed whole / in chunks / as init + media segments must read the
+# same however they are cut and never panic or over-allocate, and a
+# fragmented file our muxer wrote must read as the seekable demuxer
+# reads it.
+[[bin]]
+name = "stream"
+path = "fuzz_targets/stream.rs"
 test = false
 doc = false
