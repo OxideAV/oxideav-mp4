@@ -8,6 +8,11 @@
 //! dimensions, sample rate, channel count, configuration record, start
 //! time.
 //!
+//! Every file is also read forwards only, as its bytes arrive
+//! (`FragmentDemuxer`): one with movie fragments or with its `moov`
+//! first gives the packets the seekable demuxer gives, and one whose
+//! samples precede the `moov` that lists them is refused as such.
+//!
 //! The test skips when the tools are absent and generates everything in
 //! a temporary directory. Where this crate reports something else than
 //! that reader on purpose, the rule is stated at the comparison
@@ -1101,6 +1106,9 @@ fn compare(case: &Case, theirs: &BTreeMap<u32, Stream>, ours: &Ours) -> Vec<Stri
     issues
 }
 
+/// Files of the matrix the forward-only reader read (and agreed on).
+static FORWARD_ONLY: AtomicUsize = AtomicUsize::new(0);
+
 enum Outcome {
     /// The tool did not write this combination.
     NotWritten,
@@ -1138,6 +1146,20 @@ fn run_case(dir: &Path, case: &Case) -> Outcome {
     {
         issues.push(format!("open modes: {e}"));
     }
+    // Read forwards only, as the bytes arrive, a file gives the same
+    // packets — or, when its samples precede the `moov` that lists
+    // them, says that it cannot be read that way.
+    match std::fs::read(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| common::forward_only_agrees(&bytes, 4096))
+    {
+        Ok(true) => FORWARD_ONLY.fetch_add(1, Ordering::Relaxed),
+        Ok(false) => 0,
+        Err(e) => {
+            issues.push(e);
+            0
+        }
+    };
     if case.name.starts_with("chapters") && ours.chapters != ["One", "Two"] {
         issues.push(format!("chapters: {:?}", ours.chapters));
     }
@@ -1218,9 +1240,11 @@ fn foreign_files_demux_like_the_reference_reader() {
             }
         }
     }
+    let forward_only = FORWARD_ONLY.load(Ordering::Relaxed);
     eprintln!(
         "black-box matrix: {pass} of {} files agree ({failed} differ); \
-         {skipped} combinations the tool did not write",
+         {skipped} combinations the tool did not write; \
+         {forward_only} also read forwards only",
         pass + failed
     );
     if major < VALIDATED_MAJOR {
@@ -1232,5 +1256,10 @@ fn foreign_files_demux_like_the_reference_reader() {
     assert_eq!(failed, 0, "{failed} files differ from the reference reader");
     if filter.is_empty() {
         assert!(pass >= 600, "only {pass} files were compared");
+        // Every layout with movie fragments or the `moov` first.
+        assert!(
+            forward_only >= 150,
+            "only {forward_only} files were read forwards only"
+        );
     }
 }

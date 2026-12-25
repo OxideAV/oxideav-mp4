@@ -153,3 +153,70 @@ pub fn open_modes_agree(bytes: &[u8], seeks: usize) -> Result<bool, String> {
     }
     Ok(true)
 }
+
+/// Read `bytes` through the forward-only reader, pushed `chunk` at a
+/// time, and hold its packets against the seekable demuxer's: the
+/// same ones in the same order. `Ok(false)` when the file is not one a
+/// forward-only read can take (its sample data precedes the `moov`
+/// that lists it, or the `moov` lists more samples than such a read
+/// keeps) — which the reader must say, not get wrong.
+#[allow(dead_code)]
+pub fn forward_only_agrees(bytes: &[u8], chunk: usize) -> Result<bool, String> {
+    use oxideav_core::Error;
+    let mut seekable = match oxideav_mp4::demux::open_typed(
+        Box::new(Cursor::new(bytes.to_vec())),
+        &NullCodecResolver,
+    ) {
+        Ok(d) => d,
+        Err(_) => return Ok(false),
+    };
+    let mut want = Vec::new();
+    loop {
+        match seekable.next_packet() {
+            Ok(p) => want.push(brief(&p)),
+            Err(e) if e.is_eof() => break,
+            Err(e) => want.push(format!("error: {e}")),
+        }
+    }
+    let mut d = oxideav_mp4::FragmentDemuxer::new();
+    let mut got = Vec::new();
+    let mut refused = false;
+    let mut read = |d: &mut oxideav_mp4::FragmentDemuxer| -> Result<bool, String> {
+        loop {
+            match d.poll_packet() {
+                Ok(Some(p)) => got.push(brief(&p)),
+                Ok(None) => return Ok(false),
+                Err(Error::Eof) => return Ok(true),
+                Err(Error::Unsupported(_)) => refused = true,
+                Err(e) => return Err(format!("forward-only: {e}")),
+            }
+        }
+    };
+    for part in bytes.chunks(chunk.max(1)) {
+        d.push(part).map_err(|e| e.to_string())?;
+        if read(&mut d)? {
+            return Err("forward-only: end before the input's".into());
+        }
+    }
+    d.end();
+    if !read(&mut d)? {
+        return Err("forward-only: asks for more after the end".into());
+    }
+    if refused {
+        return Ok(false);
+    }
+    if got.len() != want.len() {
+        return Err(format!(
+            "forward-only: {} packets, seekable {}",
+            got.len(),
+            want.len()
+        ));
+    }
+    if let Some(n) = (0..got.len()).find(|&n| got[n] != want[n]) {
+        return Err(format!(
+            "forward-only packet {n} differs:\n{}\n{}",
+            got[n], want[n]
+        ));
+    }
+    Ok(true)
+}
