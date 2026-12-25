@@ -42,6 +42,9 @@ pub use options::{
 // read back off `Mp4Demuxer`, so it belongs at the root alongside the
 // options types even though it is defined in `demux`.
 pub use demux::HeaderTimestamps;
+// The forward-only reader of movie fragments (an init segment, then
+// media segments as they arrive).
+pub use demux::{FragmentDemuxer, FragmentEvent, FragmentInfo, FragmentTrackInfo};
 
 use oxideav_core::ContainerRegistry;
 
@@ -72,6 +75,12 @@ pub fn register_containers(reg: &mut ContainerRegistry) {
     // when piped through a segment slicer.
     reg.register_muxer("dash", muxer::open_dash);
     reg.register_muxer("cmaf", muxer::open_dash);
+    // The same two names read: movie fragments as they arrive, from an
+    // input that is only ever read forwards (see
+    // `demux::FragmentDemuxer`). A complete file is better opened as
+    // "mp4", which can seek in it.
+    reg.register_demuxer("dash", demux::open_streaming);
+    reg.register_demuxer("cmaf", demux::open_streaming);
     reg.register_extension("mp4", "mp4");
     reg.register_extension("m4a", "mp4");
     reg.register_extension("m4v", "mp4");
@@ -131,6 +140,10 @@ mod tests {
         assert_eq!(ctx.containers.container_for_extension("mp4"), Some("mp4"));
         assert_eq!(ctx.containers.container_for_extension("mov"), Some("mov"));
         assert_eq!(ctx.containers.container_for_extension("m4s"), Some("dash"));
+        // `.m4s` resolves to a container that reads (forwards only)
+        // as well as writes.
+        assert!(ctx.containers.demuxer_names().any(|n| n == "dash"));
+        assert!(ctx.containers.demuxer_names().any(|n| n == "cmaf"));
         // `.mov` resolves to a container that can be demuxed as well as muxed.
         assert!(ctx.containers.demuxer_names().any(|n| n == "mov"));
         assert!(ctx.containers.muxer_names().any(|n| n == "mov"));
