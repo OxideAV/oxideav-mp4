@@ -6,7 +6,7 @@ name: Fuzz
 # whose every nesting level — `moov > trak > mdia > minf > stbl`, the
 # parallel fragmented `moof > traf > trun`, the file-level `meta` HEIF
 # item catalogue, and the CENC encryption framing — is driven by
-# attacker-controlled length and count fields. Six targets share the
+# attacker-controlled length and count fields. Seven targets share the
 # budget:
 #
 #   * demux           — arbitrary bytes must open-or-error through the
@@ -27,6 +27,11 @@ name: Fuzz
 #   * cenc_roundtrip  — encrypt∘decrypt identity under arbitrary-but-
 #                       valid §10 scheme × tenc × subsample metadata,
 #                       plus hostile plan / senc / seig walks.
+#   * stream          — the forward-only reader of movie fragments:
+#                       hostile bytes read the same however they are
+#                       cut into pushes (never panic/OOM), and a
+#                       fragmented file our muxer wrote reads as the
+#                       seekable demuxer reads it.
 
 on:
   schedule:

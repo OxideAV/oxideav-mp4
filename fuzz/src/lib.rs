@@ -21,6 +21,11 @@
 //!   packet drain, and both seek paths. Whether the input opens or
 //!   errors is the input's business; panics, aborts, debug-build
 //!   overflow, and attacker-proportional allocations are the bugs.
+//! * [`exercise_stream`] — the same contract for the forward-only
+//!   reader of movie fragments, plus two oracles of its own: however
+//!   the input is cut into pushes it reads the same, and
+//!   ([`stream_matches_seekable`]) a fragmented file our muxer wrote
+//!   reads as the seekable demuxer reads it.
 
 use std::io::{Cursor, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex};
@@ -693,4 +698,189 @@ pub fn exercise_open_modes(data: &[u8]) {
             }
         }
     }
+}
+
+// ─────────────────────── Forward-only reader ───────────────────────
+
+/// Bound on the events read per pass of [`exercise_stream`].
+pub const MAX_STREAM_EVENTS: usize = 2048;
+
+fn sum(data: &[u8]) -> u32 {
+    data.iter()
+        .fold(0u32, |a, &b| a.wrapping_mul(31).wrapping_add(u32::from(b)))
+}
+
+fn packet_brief(p: &Packet) -> String {
+    format!(
+        "s{} pts {:?} dts {:?} dur {:?} key {} discard {} len {} sum {}",
+        p.stream_index,
+        p.pts,
+        p.dts,
+        p.duration,
+        p.flags.keyframe,
+        p.flags.discard,
+        p.data.len(),
+        sum(&p.data),
+    )
+}
+
+/// Read out what a [`FragmentDemuxer`](oxideav_mp4::FragmentDemuxer)
+/// holds, one line per event or error, until it asks for more (`false`)
+/// or ends (`true`).
+fn stream_drain(d: &mut oxideav_mp4::FragmentDemuxer, log: &mut Vec<String>) -> bool {
+    use oxideav_mp4::FragmentEvent;
+    while log.len() < MAX_STREAM_EVENTS {
+        match d.poll_event() {
+            Ok(Some(FragmentEvent::Packet(p))) => log.push(packet_brief(&p)),
+            Ok(Some(FragmentEvent::Fragment(f))) => {
+                let _ = f.span_micros();
+                log.push(format!("{f:?}"));
+                let _ = d.fragment_senc_records().len();
+                let _ = d.fragment_sai_records().len();
+                let _ = d.fragment_psshes().len();
+                let _ = d.fragment_sample_groups().len();
+                let _ = d.fragment_piff_senc_records().len();
+                let _ = d.fragment_piff_psshes().len();
+                let _ = d.fragment_empty_durations().len();
+            }
+            Ok(Some(FragmentEvent::StreamParams { generation })) => {
+                assert_eq!(generation, d.stream_params_generation());
+                log.push(format!("streams {generation}: {:?}", d.streams()));
+            }
+            Ok(Some(other)) => log.push(format!("{other:?}")),
+            Ok(None) => return false,
+            Err(e) if e.is_eof() => return true,
+            Err(e) => log.push(format!("error: {e}")),
+        }
+    }
+    true
+}
+
+/// Everything the forward-only reader says about `data` pushed
+/// `chunk` bytes at a time.
+fn stream_log(data: &[u8], chunk: usize) -> Vec<String> {
+    let mut d = oxideav_mp4::FragmentDemuxer::new();
+    // A run without per-sample fields lists samples at no cost in
+    // bytes; keep a hostile one from dominating the run.
+    d.set_max_fragment_samples(4096);
+    let mut log = Vec::new();
+    for part in data.chunks(chunk.max(1)) {
+        d.push(part).expect("push under the default limit");
+        if stream_drain(&mut d, &mut log) {
+            return log;
+        }
+        assert!(
+            d.buffered_bytes() <= data.len(),
+            "more held than was pushed"
+        );
+    }
+    d.end();
+    let ended = stream_drain(&mut d, &mut log);
+    assert!(ended, "an ended reader asks for more");
+    if log.len() < MAX_STREAM_EVENTS {
+        assert_eq!(d.buffered_bytes(), 0, "bytes left behind at the end");
+        assert!(matches!(d.poll_event(), Err(e) if e.is_eof()));
+    }
+    let _ = (
+        d.position(),
+        d.truncations(),
+        d.major_brand(),
+        d.is_fragmented(),
+        d.sample_description_index_of_last_packet(),
+        d.psshes().len(),
+        d.piff_psshes().len(),
+        d.piff_tencs().len(),
+        d.metadata().len(),
+        d.duration_micros(),
+    );
+    log
+}
+
+/// Feed `data` to the forward-only reader of movie fragments: whole,
+/// in chunks of a size the input picks, through a reader, and as an
+/// init segment followed by media segments cut where the input says.
+/// Nothing may panic or wait for bytes after the end, and the first
+/// two must say the same thing — what is read does not depend on how
+/// the bytes arrived.
+pub fn exercise_stream(data: &[u8]) {
+    use oxideav_mp4::FragmentDemuxer;
+    let whole = stream_log(data, data.len().max(1));
+    let chunk = 1 + data.first().copied().unwrap_or(0) as usize % 97;
+    let cut = stream_log(data, chunk);
+    assert_eq!(whole, cut, "pushed whole and pushed {chunk} at a time");
+
+    // Through the `Demuxer` trait, from a reader.
+    if let Ok(mut d) =
+        FragmentDemuxer::from_reader(Box::new(Cursor::new(data.to_vec())), &NullCodecResolver)
+    {
+        let mut packets = 0usize;
+        let mut errors = 0usize;
+        while packets < MAX_PACKETS_PER_INPUT && errors < MAX_PACKETS_PER_INPUT {
+            match d.next_packet() {
+                Ok(_) => packets += 1,
+                Err(e) if e.is_eof() => break,
+                Err(e) => {
+                    assert!(!e.is_need_more(), "a reader at its end asks for more");
+                    errors += 1;
+                }
+            }
+        }
+    }
+
+    // As segments: the first `split` bytes as the init segment, the
+    // rest as media segments, with a seek and a re-init in between.
+    let split = data
+        .get(1)
+        .map_or(0, |&b| (b as usize * data.len()) / 256)
+        .min(data.len());
+    let (init, media) = data.split_at(split);
+    if let Ok(mut d) = FragmentDemuxer::from_init(init, &NullCodecResolver) {
+        d.set_max_fragment_samples(4096);
+        let _ = d.segment_info(media);
+        let mut log = Vec::new();
+        let third = media.len() / 3;
+        let _ = d.push_segment(&media[..third]);
+        stream_drain(&mut d, &mut log);
+        d.discontinuity();
+        let _ = d.set_init(init, &NullCodecResolver);
+        let _ = d.push_segment_at(split as u64 + third as u64, &media[third..2 * third]);
+        stream_drain(&mut d, &mut log);
+        d.flush();
+        let _ = d.push_segment(&media[2 * third..]);
+        d.end();
+        log.clear();
+        let ended = stream_drain(&mut d, &mut log);
+        assert!(ended, "an ended reader asks for more");
+    }
+}
+
+/// A fragmented file this crate's muxer wrote reads through the
+/// forward-only reader exactly as through the seekable demuxer: the
+/// same packets in the same order. Panics where they differ.
+pub fn stream_matches_seekable(bytes: &[u8], chunk: usize) {
+    let rs: Box<dyn ReadSeek> = Box::new(Cursor::new(bytes.to_vec()));
+    let mut seekable = oxideav_mp4::demux::open_typed(rs, &NullCodecResolver)
+        .expect("a file our muxer wrote opens");
+    let mut want = Vec::new();
+    while let Ok(p) = seekable.next_packet() {
+        want.push(packet_brief(&p));
+    }
+    let mut d = oxideav_mp4::FragmentDemuxer::new();
+    let mut got = Vec::new();
+    let read = |d: &mut oxideav_mp4::FragmentDemuxer, got: &mut Vec<String>| loop {
+        match d.poll_packet() {
+            Ok(Some(p)) => got.push(packet_brief(&p)),
+            Ok(None) => return false,
+            Err(e) if e.is_eof() => return true,
+            Err(e) => panic!("forward-only read of a file our muxer wrote: {e}"),
+        }
+    };
+    for part in bytes.chunks(chunk.max(1)) {
+        d.push(part).expect("push");
+        assert!(!read(&mut d, &mut got), "end before `end()`");
+    }
+    d.end();
+    assert!(read(&mut d, &mut got));
+    assert_eq!(got, want, "forward-only against seekable");
+    assert_eq!(d.truncations(), 0);
 }
