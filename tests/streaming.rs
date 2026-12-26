@@ -150,6 +150,9 @@ fn through_trait(mut d: Box<dyn Demuxer>) -> Vec<Packet> {
 fn stream_brief(s: &StreamInfo) -> String {
     let mut p = s.params.clone();
     p.frame_rate = None;
+    // The trim counts need every sample's duration: the forward-only
+    // reader leaves them unspecified, in the record as in the options.
+    p.gapless = Default::default();
     let mut kept = oxideav_core::CodecOptions::new();
     for (k, v) in p.options.iter().filter(|(k, _)| !k.starts_with("gapless_")) {
         kept.insert(k, v);

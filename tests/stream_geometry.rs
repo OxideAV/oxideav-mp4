@@ -250,3 +250,25 @@ fn colour_signal_from_colr() {
     let p = Movie::new(64, 32).with(b"colr", b"nclc\0\x01").params();
     assert!(p.color_signal.is_unspecified());
 }
+
+/// The forward-only reader states the same geometry and colour signal
+/// as the seekable demuxer: both are the `moov`'s to say.
+#[test]
+fn forward_only_reader_states_the_same() {
+    let colr = [&b"nclx"[..], &[0, 9, 0, 16, 0, 9, 0x80]].concat();
+    let mut m = Movie::new(1920, 1080)
+        .with(b"pasp", &words(&[4, 3]))
+        .with(b"fiel", &[2, 6])
+        .with(b"colr", &colr);
+    m.track_matrix = quarter_turn_cw(1080);
+    let want = m.params();
+    assert_eq!(
+        want.geometry.orientation(),
+        Some(DisplayOrientation::rotated_cw(1))
+    );
+    let input = Box::new(Cursor::new(m.bytes()));
+    let d = oxideav_mp4::FragmentDemuxer::from_reader(input, &NullCodecResolver).unwrap();
+    let got = &d.streams()[0].params;
+    assert_eq!(got.geometry, want.geometry);
+    assert_eq!(got.color_signal, want.color_signal);
+}

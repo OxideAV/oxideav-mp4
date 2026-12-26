@@ -345,6 +345,12 @@ fn build_init(
             s.duration = None;
         }
         s.start_time = None;
+        // The picture's geometry is the moov's to say (track and movie
+        // matrices, `pasp`, `clap`, `fiel`), as for a complete file.
+        if t.media_type == oxideav_core::MediaType::Video {
+            let (w, h) = (s.params.width, s.params.height);
+            s.params.geometry = super::geometry::video_geometry(t, &parsed.movie_matrix, w, h);
+        }
         // §10.1 roll distance, from the track's own description (one
         // that only a fragment carries is in
         // `fragment_sample_groups`).
@@ -706,7 +712,11 @@ enum Step {
 /// complete file allows ([`Mp4Demuxer::samples`](super::Mp4Demuxer::samples)),
 /// and what only the whole file states: a stream's `start_time`, its
 /// `duration` when the `moov` leaves it out, a video stream's nominal
-/// `frame_rate`, and the gapless figures.
+/// `frame_rate`, and the gapless figures (`params.gapless` stays
+/// unspecified). An input that ends inside a box or a sample is
+/// counted ([`truncations`](Self::truncations)) and ends with
+/// [`Error::Eof`]; it is not the `UnexpectedEof` I/O error the
+/// seekable demuxer gives for a file cut short.
 pub struct FragmentDemuxer {
     window: Window,
     /// Stream position of the next top-level box header.
