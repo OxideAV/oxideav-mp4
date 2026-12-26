@@ -45,6 +45,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fuzz target `stream` for the forward-only reader, and a
   `forward-only read` row in `benches/throughput.rs`.
 
+### Fixed
+
+- `CodecParameters::geometry` and `color_signal` filled from the track and movie matrices, `pasp`, `clap`, `fiel` and `colr` (also by `FragmentDemuxer`)
+- `CodecParameters::gapless` filled from the edit list or `iTunSMPB`
+- a file cut short plays to the cut and reports `UnexpectedEof` instead of failing to open or ending like a whole one (`Mp4Demuxer`; `FragmentDemuxer` keeps counting `truncations()`)
+- `vvcC` configuration record of `vvc1` / `vvi1` tracks delivered as extradata
+- `iloc` extents that take no bytes no longer multiply memory use
+
 ## [0.0.12](https://github.com/OxideAV/oxideav-mp4/compare/v0.0.11...v0.0.12) - 2026-12-13
 
 ### Other

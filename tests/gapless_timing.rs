@@ -2,7 +2,7 @@
 //! files carry it: the M4A iTunSMPB item, and an edit list with an AAC
 //! roll group.
 
-use oxideav_core::{Demuxer, RuntimeContext};
+use oxideav_core::{Demuxer, GaplessInfo, RuntimeContext};
 use oxideav_mp4::demux::{GaplessSource, GaplessTiming, open_typed};
 
 fn timing(data: &[u8]) -> Option<GaplessTiming> {
@@ -139,4 +139,32 @@ fn no_carrier_means_none() {
     assert_eq!(timing(data), None);
     let (_, flat) = rate_and_flat(data);
     assert!(flat.is_empty());
+}
+
+/// The record every container shares: a player reads
+/// `params.gapless` without knowing which carriage stated it.
+#[test]
+fn stream_parameters_carry_the_trim() {
+    let info = |data: &[u8]| {
+        let ctx = RuntimeContext::new();
+        let d = open_typed(Box::new(std::io::Cursor::new(data.to_vec())), &ctx.codecs).unwrap();
+        d.streams()[0].params.gapless
+    };
+    let counts = |priming, valid, padding| {
+        GaplessInfo::new()
+            .with_priming(priming)
+            .with_valid_samples(valid)
+            .with_padding(padding)
+    };
+    // iTunSMPB.
+    assert_eq!(
+        info(include_bytes!("fixtures/apple-aac-20000.m4a")),
+        counts(2112, 20000, 416)
+    );
+    // An edit list with an AAC roll group.
+    assert_eq!(
+        info(include_bytes!("fixtures/aac-elst-roll.mp4")),
+        counts(1024, 24000, 576)
+    );
+    assert!(info(include_bytes!("fixtures/pcm-mono.mov")).is_unspecified());
 }

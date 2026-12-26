@@ -8,17 +8,20 @@
 //!
 //! `next_packet` then serves them in order by seeking into the mdat.
 
+mod geometry;
 mod video_config;
 
 use std::collections::HashSet;
 use std::io::{Seek, SeekFrom};
 
+use oxideav_core::geometry::FieldOrder;
 use oxideav_core::{AttachedPicture, Chapter, Demuxer, PictureType, ReadSeek, Timestamp};
 use oxideav_core::{
-    CodecId, CodecParameters, CodecResolver, CodecTag, Error, MediaType, Packet, ProbeContext,
-    Rational, Result, SampleFormat, StreamInfo, TimeBase,
+    CodecId, CodecParameters, CodecResolver, CodecTag, Error, GaplessInfo, MediaType, Packet,
+    ProbeContext, Rational, Result, SampleFormat, StreamInfo, TimeBase,
 };
 
+use self::geometry::{color_signal, video_geometry};
 use crate::boxes::*;
 use crate::cenc::{
     PIFF_PSSH_USERTYPE, PIFF_SENC_USERTYPE, PIFF_TENC_USERTYPE, PiffSencBox, PiffTencBox, PsshBox,
@@ -117,7 +120,58 @@ fn open_with(
     // is shadowed until the walk is over.
     let mut scan = TopLevelScan::new(&mut *input);
     let walk = &mut scan;
-    while let Some(hdr) = read_box_header(&mut *walk)? {
+    let file_len = walk.seek(SeekFrom::End(0))?;
+    walk.seek(SeekFrom::Start(0))?;
+    // Where a file that stops before its end was reached lost it: the
+    // offset of the box it ends inside of.
+    let mut cut_at: Option<u64> = None;
+    loop {
+        let box_start = walk.stream_position()?;
+        let hdr = match read_box_header(&mut *walk) {
+            Ok(Some(h)) => h,
+            Ok(None) => break,
+            // The movie is known and what is left cannot hold a box
+            // header: play what precedes it.
+            Err(_) if moov.is_some() && file_len.saturating_sub(box_start) < 16 => {
+                walk.seek(SeekFrom::Start(box_start))?;
+                let mut rest = Vec::new();
+                std::io::Read::read_to_end(&mut *walk, &mut rest)?;
+                // (Zero bytes are padding, not a box — four at least,
+                // since fewer may be the start of a box's size.)
+                if rest.len() < 4 || rest.iter().any(|&b| b != 0) {
+                    cut_at = Some(box_start);
+                }
+                break;
+            }
+            Err(e) => return Err(e),
+        };
+        // (`read_box_header` rejects a size whose end leaves a u64.)
+        if hdr
+            .total_size
+            .is_some_and(|size| box_start + size > file_len)
+        {
+            let movie_known = moov.is_some();
+            match hdr.fourcc {
+                // Media after the movie header: every sample whose
+                // bytes are there plays, the first one that is not
+                // reports it (`next_packet`).
+                MDAT if movie_known => {}
+                // Free space holds nothing to lose.
+                _ if matches!(&hdr.fourcc, b"free" | b"skip" | b"wide") => {}
+                MOOV | MDAT => {
+                    return Err(ends_early(format!(
+                        "MP4: the file ends inside its '{}' box (offset {box_start}), before the \
+                         movie header is complete",
+                        String::from_utf8_lossy(&hdr.fourcc),
+                    )));
+                }
+                _ if movie_known => {
+                    cut_at = Some(box_start);
+                    break;
+                }
+                _ => {}
+            }
+        }
         match hdr.fourcc {
             FTYP => {
                 saw_ftyp = true;
@@ -313,7 +367,16 @@ fn open_with(
     let mut streams: Vec<StreamInfo> = Vec::with_capacity(parsed.tracks.len());
     let mut samples: Vec<SampleRef> = Vec::new();
     for (i, t) in parsed.tracks.iter().enumerate() {
-        streams.push(build_stream_info(i as u32, t, codecs));
+        let mut stream = build_stream_info(i as u32, t, codecs);
+        if t.media_type == MediaType::Video {
+            stream.params.geometry = video_geometry(
+                t,
+                &parsed.movie_matrix,
+                stream.params.width,
+                stream.params.height,
+            );
+        }
+        streams.push(stream);
     }
     // A movie without fragments whose tables are regular is read from
     // the tables as packets are asked for (see `demux_lazy.rs`); any
@@ -1049,6 +1112,11 @@ fn open_with(
     // Flat mirror of the typed accessors, the way the `elst_*` keys
     // mirror `edit_list`.
     for ((s, g), roll) in streams.iter_mut().zip(&gapless).zip(&roll_distances) {
+        // The typed record players and muxers read, whatever the
+        // container.
+        if let Some(g) = g {
+            s.params.gapless = g.info();
+        }
         let o = &mut s.params.options;
         if let Some(g) = g {
             o.insert("gapless_priming".to_string(), g.priming.to_string());
@@ -1070,6 +1138,7 @@ fn open_with(
         streams,
         samples,
         cursor: 0,
+        cut_at,
         on_demand: None,
         sync_indexes: Vec::new(),
         read_block: Vec::new(),
@@ -1146,6 +1215,16 @@ fn open_with(
         }
     }
     Ok(demuxer)
+}
+
+/// The error for a file that stops before the bytes its boxes promise:
+/// what a read past the end of the input gives, with a message, so a
+/// caller can tell a cut file from a malformed one.
+fn ends_early(message: String) -> Error {
+    Error::Io(std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        message,
+    ))
 }
 
 /// One ISO/IEC 23009-1 §5.10.3.3 `emsg` DASH Event Message Box
@@ -2116,6 +2195,9 @@ struct Track {
     /// §12.1.4 — `clap` (CleanApertureBox) in the active
     /// `VisualSampleEntry`. `None` when absent. First one wins.
     clap: Option<ClapRecord>,
+    /// QuickTime `fiel` (Field Handling) extension of the sample entry:
+    /// progressive, or the order of the two fields.
+    field_order: FieldOrder,
     /// §12.1.5 — `colr` (ColourInformationBox) in the active
     /// `VisualSampleEntry`. `None` when absent. The spec permits several
     /// `colr` boxes (most-accurate first); the first encountered wins.
@@ -4531,6 +4613,14 @@ pub fn parse_iloc_box(body: &[u8]) -> Option<IlocBox> {
         let data_reference_index = read_sized_be(body, &mut pos, 2)? as u16;
         let base_offset = read_sized_be(body, &mut pos, base_offset_size as usize)?;
         let extent_count = read_sized_be(body, &mut pos, 2)?;
+        // With every extent field zero bits wide an extent takes no
+        // bytes: all of them name the whole of the source (§8.11.3.3),
+        // and only one can mean anything. Without a limit an item of
+        // a few bytes could ask for 65535 of them.
+        let indexed = (version == 1 || version == 2) && index_size > 0;
+        if extent_count > 1 && offset_size == 0 && length_size == 0 && !indexed {
+            return None;
+        }
         let mut extents = Vec::new();
         for _ in 0..extent_count {
             let extent_index = if (version == 1 || version == 2) && index_size > 0 {
@@ -6017,6 +6107,7 @@ fn parse_trak(body: &[u8], file_size: u64) -> Result<Option<Track>> {
         btrt: None,
         pasp: None,
         clap: None,
+        field_order: FieldOrder::Unspecified,
         colr: None,
         hmhd: None,
         gmin: None,
@@ -7037,7 +7128,8 @@ fn elst_leading_media_time(elst: &[ElstEntry]) -> i64 {
 /// its decoded length (the sum of its sample durations) minus priming
 /// and valid.
 ///
-/// Mirrored on the stream's `params.options` as `gapless_priming` /
+/// Reported on the stream as `params.gapless` ([`GaplessTiming::info`]),
+/// and mirrored on `params.options` as `gapless_priming` /
 /// `gapless_valid` / `gapless_remainder` / `gapless_source`, plus
 /// `gapless_conflict = 1` when the carriages contradict each other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7075,6 +7167,16 @@ impl GaplessTiming {
     pub fn with_conflict(mut self, conflict: bool) -> Self {
         self.conflict = conflict;
         self
+    }
+
+    /// The same counts as the core trim record
+    /// (`CodecParameters::gapless`). A trim too long for its 32-bit
+    /// field is left unspecified rather than cut short.
+    pub fn info(&self) -> GaplessInfo {
+        let mut info = GaplessInfo::new().with_valid_samples(self.valid);
+        info.priming = u32::try_from(self.priming).ok();
+        info.padding = u32::try_from(self.remainder).ok();
+        info
     }
 
     /// `priming + valid + remainder`: the decoded length of the track.
@@ -9209,6 +9311,10 @@ fn parse_video_sample_entry(entry: &[u8], t: &mut Track) -> Result<()> {
             b"avcC" => t.extradata = body.to_vec(),
             // HEVCDecoderConfigurationRecord (ISO/IEC 14496-15 §8.3.3).
             b"hvcC" => t.extradata = body.to_vec(),
+            // VvcDecoderConfigurationRecord (ISO/IEC 14496-15 §11.2.4).
+            // Unlike avcC and hvcC the box is a FullBox: the record
+            // follows its version and flags.
+            b"vvcC" if body.len() > 4 => t.extradata = body[4..].to_vec(),
             // AV1CodecConfigurationRecord — av1C box per the AV1 ISOBMFF spec.
             b"av1C" => t.extradata = body.to_vec(),
             // VPCodecConfigurationRecord — vpcC box for VP8 / VP9.
@@ -9263,6 +9369,13 @@ fn parse_video_sample_entry(entry: &[u8], t: &mut Track) -> Result<()> {
             b"clap" if t.clap.is_none() => {
                 if let Some(rec) = parse_clap(body) {
                     t.clap = Some(rec);
+                }
+            }
+            // QuickTime Field Handling extension: the field count and
+            // the ordering code, one byte each.
+            b"fiel" if t.field_order.is_unspecified() => {
+                if let Some(&[count, ordering]) = body.first_chunk::<2>() {
+                    t.field_order = FieldOrder::from_field_atom(count, ordering);
                 }
             }
             // ColourInformationBox (§12.1.5) — a plain Box; the spec
@@ -14136,7 +14249,12 @@ fn build_stream_info(index: u32, t: &Track, codecs: &dyn CodecResolver) -> Strea
     // (`rICC` / `prof`) only `colr_type` + `colr_icc_len` (profile byte
     // length) are emitted (the raw profile is reachable via the typed
     // record). An unknown colour type emits `colr_type=<fourcc>`.
+    // The code points also fill the typed `params.color_signal`, which is
+    // what converters and renderers read.
     if let Some(c) = &t.colr {
+        if let Some(signal) = color_signal(c) {
+            params.color_signal = signal;
+        }
         match c {
             ColrRecord::Nclx {
                 colour_primaries,
@@ -14810,6 +14928,9 @@ pub struct Mp4Demuxer {
     /// expanded at open. Empty when `on_demand` holds the tables.
     samples: Vec<SampleRef>,
     cursor: usize,
+    /// The offset of the box after the movie header that the file ends
+    /// inside of, until `next_packet` has reported it.
+    cut_at: Option<u64>,
     /// The sample tables, read as packets are asked for.
     on_demand: Option<Box<lazy::LazyTables>>,
     /// Per-stream sync-sample index, built on the stream's first seek.
@@ -15655,14 +15776,31 @@ impl Demuxer for Mp4Demuxer {
         &self.streams
     }
 
+    /// The next sample in file order, or [`Error::Eof`] after the last.
+    ///
+    /// A file that stops short — a partial download, a recording cut
+    /// off — is told apart from that clean end: every packet whose
+    /// bytes are present comes first, then an [`Error::Io`] of kind
+    /// [`UnexpectedEof`](std::io::ErrorKind::UnexpectedEof), once per
+    /// sample the tables describe but the file does not hold, or once
+    /// when the file ends inside a later movie fragment.
     fn next_packet(&mut self) -> Result<Packet> {
-        let s = match self.on_demand.as_mut() {
-            Some(tables) => tables.next()?.ok_or(Error::Eof)?,
+        let next = match self.on_demand.as_mut() {
+            Some(tables) => tables.next()?,
             None => {
-                let s = *self.samples.get(self.cursor).ok_or(Error::Eof)?;
-                self.cursor += 1;
+                let s = self.samples.get(self.cursor).copied();
+                self.cursor += usize::from(s.is_some());
                 s
             }
+        };
+        let Some(s) = next else {
+            return Err(match self.cut_at.take() {
+                Some(at) => ends_early(format!(
+                    "MP4: the file ends inside the box at offset {at}; the media after it is \
+                     missing"
+                )),
+                None => Error::Eof,
+            });
         };
         self.last_sdi = Some(s.sdi);
         // A forged sample size (stsz / trun) cannot exceed what the
@@ -15675,7 +15813,7 @@ impl Demuxer for Mp4Demuxer {
         match s.offset.checked_add(s.size as u64) {
             Some(end) if end <= self.input_len => {}
             _ => {
-                return Err(Error::invalid(format!(
+                return Err(ends_early(format!(
                     "MP4: sample at offset {} with size {} exceeds input length {}",
                     s.offset, s.size, self.input_len
                 )));
@@ -16904,6 +17042,7 @@ mod tests {
             btrt: None,
             pasp: None,
             clap: None,
+            field_order: oxideav_core::geometry::FieldOrder::Unspecified,
             colr: None,
             hmhd: None,
             gmin: None,
@@ -20684,6 +20823,23 @@ mod tests {
         assert_eq!(a.ambient_illuminance, 100_000);
         assert_eq!(a.ambient_light_x, 15_635);
         assert_eq!(a.ambient_light_y, 16_450);
+    }
+
+    /// `vvcC` is a FullBox (ISO/IEC 14496-15 §11.2.4): the extradata is
+    /// the decoder's record, whose first byte has the five reserved
+    /// bits set, without the version and flags before it.
+    #[test]
+    fn parse_video_sample_entry_keeps_the_vvc_record() {
+        let record = [0xFFu8, 0x00, 0x65, 0x1F];
+        let body = [&[0u8; 4][..], &record].concat();
+        for (body, want) in [(&body[..], &record[..]), (&body[..4], &[])] {
+            let vvcc = wrap_box_full_size(b"vvcC", body);
+            let mut t = fresh_track();
+            t.media_type = oxideav_core::MediaType::Video;
+            super::parse_video_sample_entry(&video_sample_entry_body(64, 64, &vvcc), &mut t)
+                .unwrap();
+            assert_eq!(t.extradata, want);
+        }
     }
 
     /// First `amve` wins when two sample-entry child boxes carry one.
@@ -25388,6 +25544,23 @@ mod tests {
         let iloc = super::parse_iloc_box(&b).expect("iloc v2 parses");
         assert_eq!(iloc.items[0].item_id, 0x0001_0000);
         assert_eq!(iloc.items[0].extents[0].extent_offset, 0x55);
+    }
+
+    /// Extents whose offset, length and index are all zero bits wide
+    /// take no bytes, so their count is backed by nothing: a list of
+    /// them is refused, a single one (the whole source) is kept.
+    #[test]
+    fn parse_iloc_refuses_extents_that_take_no_bytes() {
+        let iloc = |extent_count: u16| {
+            let mut b = vec![1, 0, 0, 0, 0x00, 0x00]; // v1, every width 0
+            b.extend_from_slice(&1u16.to_be_bytes()); // item_count
+            b.extend_from_slice(&[0, 1, 0, 0, 0, 0]); // id, method, dref
+            b.extend_from_slice(&extent_count.to_be_bytes());
+            super::parse_iloc_box(&b)
+        };
+        assert_eq!(iloc(1).unwrap().items[0].extents.len(), 1);
+        assert!(iloc(2).is_none());
+        assert!(iloc(u16::MAX).is_none());
     }
 
     #[test]
