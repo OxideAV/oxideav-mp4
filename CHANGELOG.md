@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.13](https://github.com/OxideAV/oxideav-mp4/compare/v0.0.12...v0.0.13) - 2026-12-26
+
+### Fixed
+
+- fixup for #22: as_chunks_mut in the geometry test builder (clippy chunks_exact_to_as_chunks)
+- fixup for #22: the forward-only reader states the picture geometry too
+
+### Other
+
+- Merge remote-tracking branch 'origin/master' into player-fixes
+- README, CHANGELOG, ENGINEERING: movie fragments as they arrive
+- Time the forward-only reader: a bench row and an mp4time mode
+- Fuzz target for the forward-only reader
+- Black-box matrix: every file is also read forwards only
+- Read movie fragments as they arrive: FragmentDemuxer
+- iloc extents that take no bytes are refused
+- VVC tracks carry their configuration record
+- a file cut short no longer passes for a whole or a broken one
+- the audio trim is stated in the stream parameters
+- video streams state their geometry and colour signal
+
 ### Added
 
 - `FragmentDemuxer`: movie fragments read as they arrive — an init
