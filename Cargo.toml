@@ -14,7 +14,7 @@ keywords = ["multimedia", "mp4", "iso-bmff", "container", "pure-rust"]
 categories = ["multimedia::video", "parser-implementations"]
 
 [dependencies]
-oxideav-core = "0.1"
+oxideav-core = "0.3"
 # AES-128 cryptographic primitives for the CENC (ISO/IEC 23001-7)
 # cipher driver. Pure cipher building blocks — not container or codec
 # implementations.

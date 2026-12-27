@@ -18,7 +18,7 @@ framework but usable standalone.
 
 ```toml
 [dependencies]
-oxideav-core = "0.1"
+oxideav-core = "0.3"
 oxideav-mp4 = "0.0.11"
 ```
 
