@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/OxideAV/oxideav-mp4/compare/v0.1.1...v0.1.2) - 2027-01-01
+
+### Other
+
+- preserve fractional video offsets across external MP4 copies
+
 ## [0.1.1](https://github.com/OxideAV/oxideav-mp4/compare/v0.1.0...v0.1.1) - 2026-12-27
 
 ### Other
