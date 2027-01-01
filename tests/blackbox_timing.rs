@@ -562,7 +562,7 @@ fn compare(
         for (what, k) in ["pts", "dts", "duration"].iter().zip(bad) {
             if let Some(k) = k {
                 issues.push(format!(
-                    "{who}: stream {i}: {what} of packet {k}: {:?} at {:?}, want {:?} at {:?}",
+                    "{who}: stream {i}: {what} of packet {k}: {:?} at {:?}, want {:?} at {:?} plus shift {shift:?}",
                     read.packets[k], read.time_base, want[k], tb
                 ));
             }
@@ -588,6 +588,11 @@ fn copy(from: &Path, to: &Path) -> Result<(), String> {
         .args(["-v", "error", "-y", "-nostdin", "-i"])
         .arg(from)
         .args(["-map", "0", "-c", "copy", "-bitexact"])
+        // Keep the external copy's edit list exact. Its default 1 kHz
+        // movie clock rounds a delayed video start (e.g. 1/24 s)
+        // independently of AAC priming. This is the least common
+        // multiple of the video and audio clocks in this matrix.
+        .args(["-movie_timescale", "176400000"])
         .arg(to)
         .output()
         .map_err(|e| e.to_string())?;
